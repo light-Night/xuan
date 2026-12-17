@@ -1,0 +1,23 @@
+# Mac only. Replace relay.example.org and /Users/OWNER before verification.
+serverAddr = "relay.example.org"
+serverPort = 7000
+loginFailExit = false
+
+auth.method = "token"
+auth.additionalScopes = ["HeartBeats", "NewWorkConns"]
+auth.tokenSource.type = "file"
+auth.tokenSource.file.path = "/Users/OWNER/.config/xuan-relay/tunnel.token"
+
+transport.tls.enable = true
+transport.tls.serverName = "relay.example.org"
+transport.tls.certFile = "/Users/OWNER/.config/xuan-relay/mac.crt"
+transport.tls.keyFile = "/Users/OWNER/.config/xuan-relay/mac.key"
+transport.tls.trustedCaFile = "/Users/OWNER/.config/xuan-relay/tunnel-ca.crt"
+
+# Forward opaque TCP to xuand HTTPS, never the local HTTP or admin endpoint.
+[[proxies]]
+name = "xuan-https"
+type = "tcp"
+localIP = "127.0.0.1"
+localPort = 8443
+remotePort = 443

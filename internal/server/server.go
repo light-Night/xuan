@@ -1,0 +1,284 @@
+// Package server exposes two disjoint handlers: authenticated browser traffic
+// and Mac-only policy management on the local Unix socket.
+package server
+
+import (
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"net/http"
+	"strconv"
+	"time"
+
+	"xuan/internal/access"
+	"xuan/internal/agent"
+	"xuan/internal/knowledge"
+	"xuan/internal/providers"
+	"xuan/internal/store"
+)
+
+type Server struct {
+	Store  *store.Store
+	Agent  *agent.Controller
+	Access *access.Manager
+}
+
+type object = map[string]any
+type endpoint func(*http.Request, access.Device) (any, error)
+
+func (fn endpoint) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+	d, _ := access.DeviceFrom(r.Context())
+	v, err := fn(r, d)
+	w.Header().Set("Content-Type", "application/json")
+	if err != nil {
+		status := http.StatusBadRequest
+		switch {
+		case errors.Is(err, agent.ErrDenied):
+			status = http.StatusForbidden
+		case errors.Is(err, sql.ErrNoRows), errors.Is(err, knowledge.ErrNotFound):
+			status = http.StatusNotFound
+		case errors.Is(err, agent.ErrState):
+			status = http.StatusConflict
+		}
+		w.WriteHeader(status)
+		v = object{"error": agent.SafeError(err)}
+	} else if v == nil {
+		v = object{"ok": true}
+	}
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func decode(r *http.Request, dst any) error {
+	dec := json.NewDecoder(r.Body)
+	dec.DisallowUnknownFields()
+	if dec.Decode(dst) != nil || dec.Decode(new(any)) != io.EOF {
+		return agent.ErrInvalid
+	}
+	return nil
+}
+
+func (s Server) Admin() http.Handler {
+	mux := http.NewServeMux()
+	mux.Handle("GET /admin/config", endpoint(func(_ *http.Request, _ access.Device) (any, error) {
+		return s.Agent.SavedConfig(), nil
+	}))
+	mux.Handle("PUT /admin/config", endpoint(func(r *http.Request, _ access.Device) (any, error) {
+		cfg := agent.Config{Roots: []agent.Root{}, Commands: []agent.Command{}, MCP: []agent.Server{}}
+		if err := decode(r, &cfg); err != nil {
+			return nil, err
+		}
+		return nil, s.Agent.Configure(r.Context(), cfg)
+	}))
+	mux.Handle("POST /admin/reindex", endpoint(func(r *http.Request, _ access.Device) (any, error) {
+		return nil, s.Agent.Reindex(r.Context())
+	}))
+	return s.Access.Admin(mux)
+}
+
+func (s Server) Public(web fs.FS) http.Handler {
+	mux := http.NewServeMux()
+	mux.Handle("GET /api/session", endpoint(s.session))
+	mux.Handle("GET /api/tasks", endpoint(s.list))
+	mux.Handle("POST /api/tasks", endpoint(func(r *http.Request, d access.Device) (any, error) {
+		spec := agent.Spec{LocalOnly: true}
+		if err := decode(r, &spec); err != nil {
+			return nil, err
+		}
+		return s.Agent.Plan(r.Context(), d, spec)
+	}))
+	mux.Handle("GET /api/tasks/{id}", endpoint(s.task))
+	mux.Handle("GET /api/tasks/{id}/audit", endpoint(func(r *http.Request, d access.Device) (any, error) {
+		if _, err := s.task(r, d); err != nil {
+			return nil, err
+		}
+		events, err := s.Store.Audit(r.Context(), r.PathValue("id"))
+		return object{"events": events}, err
+	}))
+	mux.Handle("POST /api/tasks/{id}/run", endpoint(func(r *http.Request, d access.Device) (any, error) {
+		var in struct {
+			Steps []string `json:"steps"`
+		}
+		if err := decode(r, &in); err != nil {
+			return nil, err
+		}
+		return nil, s.Agent.Run(r.Context(), d, r.PathValue("id"), in.Steps)
+	}))
+	mux.Handle("POST /api/tasks/{id}/stop", endpoint(func(r *http.Request, d access.Device) (any, error) {
+		return nil, s.Agent.Stop(r.Context(), d, r.PathValue("id"))
+	}))
+	mux.Handle("POST /api/tasks/{id}/approve", endpoint(func(r *http.Request, d access.Device) (any, error) {
+		var in struct {
+			ID    string `json:"id"`
+			Allow *bool  `json:"allow"`
+		}
+		if decode(r, &in) != nil || in.Allow == nil || in.ID == "" {
+			return nil, agent.ErrInvalid
+		}
+		return nil, s.Agent.Decide(r.Context(), d, r.PathValue("id"), in.ID, *in.Allow)
+	}))
+	mux.HandleFunc("GET /api/events", s.events)
+	mux.Handle("GET /api/search", endpoint(func(r *http.Request, d access.Device) (any, error) {
+		if !d.Has("read") {
+			return nil, agent.ErrDenied
+		}
+		refs, err := s.Agent.Search(r.Context(), r.URL.Query().Get("q"), r.URL.Query()["root"])
+		return object{"citations": refs}, err
+	}))
+	for _, pattern := range []string{"GET /api/memories", "POST /api/memories", "PUT /api/memories/{id}", "DELETE /api/memories/{id}"} {
+		mux.Handle(pattern, endpoint(s.memories))
+	}
+	mux.Handle("GET /api/", http.NotFoundHandler())
+	static := http.FileServerFS(web)
+	mux.HandleFunc("GET /", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Security-Policy", "default-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; img-src 'self' data:; style-src 'self' 'unsafe-inline'")
+		static.ServeHTTP(w, r)
+	})
+	return s.Access.Public(mux)
+}
+
+func (s Server) session(r *http.Request, d access.Device) (any, error) {
+	cfg := s.Agent.Config()
+	models, roots := []object{}, []object{}
+	for _, model := range cfg.Models {
+		local := model.Kind == providers.Ollama
+		if local || d.Has("cloud") {
+			models = append(models, object{"id": model.ID, "name": model.Name, "model": model.Model, "provider": model.Kind, "local": local})
+		}
+	}
+	if d.Has("read") || d.Has("write") {
+		for _, root := range cfg.Roots {
+			roots = append(roots, object{"id": root.ID, "name": root.Name, "writable": root.Writable})
+		}
+	}
+	return object{"device": d, "csrf": access.CSRFFrom(r.Context()), "models": models, "roots": roots}, nil
+}
+
+func (s Server) memories(r *http.Request, d access.Device) (any, error) {
+	if !d.Has("memory") {
+		return nil, agent.ErrDenied
+	}
+	k := s.Agent.Knowledge
+	ctx, id := r.Context(), r.PathValue("id")
+	switch r.Method {
+	case http.MethodGet:
+		rows, err := k.ListMemories(ctx)
+		return object{"memories": rows}, err
+	case http.MethodDelete:
+		return nil, k.DeleteMemory(ctx, id)
+	}
+	var in struct {
+		Text string `json:"text"`
+	}
+	if err := decode(r, &in); err != nil {
+		return nil, err
+	}
+	if r.Method == http.MethodPost {
+		return k.CreateMemory(ctx, in.Text)
+	}
+	return k.UpdateMemory(ctx, id, in.Text)
+}
+
+func (s Server) task(r *http.Request, d access.Device) (any, error) {
+	t, err := s.Store.Get(r.Context(), r.PathValue("id"))
+	if err != nil || !agent.Visible(d, t) {
+		return nil, sql.ErrNoRows
+	}
+	s.Agent.AttachApproval(d, &t)
+	return t, nil
+}
+
+func (s Server) list(r *http.Request, d access.Device) (any, error) {
+	tasks, seq, err := s.Store.List(r.Context())
+	if err != nil {
+		return nil, err
+	}
+	visible := tasks[:0]
+	for _, t := range tasks {
+		if agent.Visible(d, t) {
+			s.Agent.AttachApproval(d, &t)
+			visible = append(visible, t)
+		}
+	}
+	return object{"tasks": visible, "seq": seq}, nil
+}
+
+func (s Server) events(w http.ResponseWriter, r *http.Request) {
+	d, ok := access.DeviceFrom(r.Context())
+	if !ok || r.Method != http.MethodGet {
+		http.Error(w, "unauthorized", 401)
+		return
+	}
+	var after int64
+	raw := r.Header.Get("Last-Event-ID")
+	if raw == "" {
+		raw = r.URL.Query().Get("after")
+	}
+	if raw != "" {
+		cursor, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || cursor < 0 {
+			http.Error(w, "invalid cursor", 400)
+			return
+		}
+		after = cursor
+	}
+	ctrl := http.NewResponseController(w)
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("X-Accel-Buffering", "no")
+	if err := ctrl.Flush(); err != nil {
+		return
+	}
+	tick := time.NewTicker(15 * time.Second)
+	defer tick.Stop()
+	visible := map[string]bool{}
+	for {
+		events, wake, err := s.Store.Events(r.Context(), after)
+		if err != nil {
+			return
+		}
+		for _, event := range events {
+			if r.Context().Err() != nil {
+				return
+			}
+			after = event.Seq
+			if event.Task != nil {
+				visible[event.TaskID] = agent.Visible(d, *event.Task)
+				s.Agent.AttachApproval(d, event.Task)
+			} else if _, ok := visible[event.TaskID]; !ok {
+				// The cursor can resume in the middle of a stream.
+				t, err := s.Store.Get(r.Context(), event.TaskID)
+				if err != nil {
+					return
+				}
+				visible[event.TaskID] = agent.Visible(d, t)
+			}
+			if !visible[event.TaskID] {
+				continue
+			}
+			data, err := json.Marshal(event)
+			if err != nil {
+				return
+			}
+			_ = ctrl.SetWriteDeadline(time.Now().Add(10 * time.Second))
+			if _, err := fmt.Fprintf(w, "id: %d\ndata: %s\n\n", event.Seq, data); err != nil || ctrl.Flush() != nil {
+				return
+			}
+			_ = ctrl.SetWriteDeadline(time.Time{})
+		}
+		if len(events) > 0 {
+			continue
+		}
+		select {
+		case <-r.Context().Done():
+			return
+		case <-wake:
+		case <-tick.C:
+			if _, err := io.WriteString(w, ": keepalive\n\n"); err != nil || ctrl.Flush() != nil {
+				return
+			}
+		}
+	}
+}

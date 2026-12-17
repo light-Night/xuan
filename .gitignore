@@ -1,0 +1,20 @@
+# Daemon builds and private state
+/bin/
+/xuand
+*.test
+*.db
+*.db-wal
+*.db-shm
+*.sock
+*.key
+*.pem
+.env
+.env.local
+
+# Local verification outputs
+coverage/
+coverage.out
+test-results/
+playwright-report/
+blob-report/
+.DS_Store

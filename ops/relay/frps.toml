@@ -1,0 +1,18 @@
+# VPS only. No HTTP, HTTPS virtual host or dashboard on the relay.
+bindAddr = "0.0.0.0"
+bindPort = 7000
+proxyBindAddr = "0.0.0.0"
+allowPorts = [{ single = 443 }]
+maxPortsPerClient = 1
+detailedErrorsToClient = false
+
+auth.method = "token"
+auth.additionalScopes = ["HeartBeats", "NewWorkConns"]
+auth.tokenSource.type = "file"
+auth.tokenSource.file.path = "/etc/frp/tunnel.token"
+
+# Private tunnel PKI. Never install the public Xuan HTTPS key here.
+transport.tls.force = true
+transport.tls.certFile = "/etc/frp/relay.crt"
+transport.tls.keyFile = "/etc/frp/relay.key"
+transport.tls.trustedCaFile = "/etc/frp/tunnel-ca.crt"

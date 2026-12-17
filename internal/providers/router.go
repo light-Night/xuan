@@ -1,0 +1,151 @@
+package providers
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"net"
+	"net/http"
+	"net/url"
+	"regexp"
+	"strings"
+	"time"
+)
+
+type Router struct {
+	endpoints []Endpoint
+	keys      KeyStore
+	client    *http.Client
+}
+
+func LocalEndpoint(model string) Endpoint {
+	return Endpoint{ID: model, Name: model, Kind: Ollama, Model: model,
+		BaseURL: "http://127.0.0.1:11434", Capabilities: defaults()}
+}
+
+// Zero-valued metadata selects the baseline supported by the configured
+// models. Set explicit per-model limits for smaller or text-only models.
+func defaults() Capabilities {
+	return Capabilities{Streaming: true, Cancellation: true, Tools: true, ContextTokens: 8192}
+}
+
+// New takes a snapshot. Order gives priority for automatic selection.
+func New(endpoints []Endpoint, keys KeyStore) (*Router, error) {
+	if keys == nil {
+		keys = keychain{}
+	}
+	models := append([]Endpoint(nil), endpoints...)
+	seen := make(map[string]bool)
+	for i := range models {
+		e := &models[i]
+		e.BaseURL = strings.TrimRight(e.BaseURL, "/")
+		if e.Capabilities == (Capabilities{}) {
+			e.Capabilities = defaults()
+		}
+		if seen[e.ID] || !validEndpoint(*e) {
+			return nil, ErrConfig
+		}
+		seen[e.ID] = true
+	}
+	// Neither an environment proxy nor a redirect may move a prompt or key
+	// to another destination after selection/approval.
+	return &Router{endpoints: models, keys: keys, client: &http.Client{
+		Transport: &http.Transport{
+			DialContext:         (&net.Dialer{Timeout: 15 * time.Second}).DialContext,
+			TLSHandshakeTimeout: 15 * time.Second,
+			IdleConnTimeout:     90 * time.Second,
+			ForceAttemptHTTP2:   true,
+		},
+		Timeout: 5 * time.Minute,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}}, nil
+}
+
+var geminiModel = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]*$`)
+
+func validEndpoint(e Endpoint) bool {
+	u, err := url.Parse(e.BaseURL)
+	if err != nil || u.Hostname() == "" || u.User != nil ||
+		strings.ContainsAny(e.BaseURL, "?#\\ \t\r\n") ||
+		strings.TrimSpace(e.ID) == "" || strings.TrimSpace(e.Model) == "" ||
+		e.Capabilities.ContextTokens <= 0 {
+		return false
+	}
+	switch e.Kind {
+	case Ollama:
+		// Local Ollama can proxy requests to its own hosted models.
+		return (u.Scheme == "http" || u.Scheme == "https") &&
+			net.ParseIP(u.Hostname()).IsLoopback() && u.Path == "" &&
+			!strings.Contains(strings.ToLower(e.Model), "cloud")
+	case OpenAI, Anthropic:
+		return u.Scheme == "https"
+	case Gemini:
+		return u.Scheme == "https" && geminiModel.MatchString(e.Model)
+	default:
+		return false
+	}
+}
+
+// Route can preview an empty conversation while planning. With populated
+// messages it also computes the exact approval binding used by Stream.
+func (r *Router) Route(req Request) (Selection, error) {
+	if req.ContextTokens < 0 {
+		return Selection{}, ErrRequest
+	}
+	needsTools := len(req.Tools) > 0
+	scope := append([]string(nil), req.Scope...)
+	// Even without explicit labels, tool schemas may contain local paths
+	// or registered commands and previous turns may contain local excerpts.
+	if len(scope) == 0 && needsTools {
+		scope = append(scope, "工具定义及授权范围")
+	}
+	for _, m := range req.Messages {
+		if m.Role == "assistant" && len(scope) == 0 {
+			scope = append(scope, "历史对话")
+		}
+		if m.Role == "tool" {
+			scope = append(scope, "工具结果："+m.ToolID)
+		}
+		if len(m.ToolCalls) > 0 || m.Role == "tool" {
+			needsTools = true
+		}
+	}
+	failure := ErrUnavailable
+	for _, e := range r.endpoints {
+		if req.ModelID != "" && req.ModelID != e.ID {
+			continue
+		}
+		if req.LocalOnly && e.Kind != Ollama {
+			if failure == ErrUnavailable {
+				failure = ErrLocalOnly
+			}
+			continue
+		}
+		c := e.Capabilities
+		if !c.Streaming || !c.Cancellation || needsTools && !c.Tools || c.ContextTokens < req.ContextTokens {
+			failure = ErrCapabilities
+			continue
+		}
+		s := Selection{Endpoint: e, Reason: "自动选择：首个满足隐私、流式、取消及任务能力要求的模型"}
+		if req.ModelID != "" {
+			s.Reason = "指定模型满足隐私、流式、取消及任务能力要求"
+		}
+		if e.Kind != Ollama && len(scope) > 0 {
+			s.Scope = scope
+			req.Approval = ""
+			data, err := json.Marshal(struct {
+				Endpoint Endpoint
+				Request  Request
+			}{e, req})
+			if err != nil {
+				return Selection{}, ErrRequest
+			}
+			sum := sha256.Sum256(data)
+			s.ApprovalDigest = hex.EncodeToString(sum[:])
+		}
+		return s, nil
+	}
+	return Selection{}, failure
+}

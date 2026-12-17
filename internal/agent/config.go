@@ -1,0 +1,241 @@
+package agent
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"slices"
+
+	"xuan/internal/knowledge"
+	"xuan/internal/providers"
+	"xuan/internal/store"
+	"xuan/internal/tools"
+)
+
+type Root struct {
+	ID       string `json:"id"`
+	Name     string `json:"name"`
+	Path     string `json:"path"`
+	Writable bool   `json:"writable"`
+}
+
+type Command struct {
+	Name string `json:"name"`
+	tools.Command
+}
+
+type Server struct {
+	Name string `json:"name"`
+	tools.Server
+}
+
+type Config struct {
+	Models    []providers.Endpoint `json:"models"`
+	Roots     []Root               `json:"roots"`
+	Commands  []Command            `json:"commands"`
+	MCP       []Server             `json:"mcp"`
+	SearchURL string               `json:"searchURL"`
+}
+
+type policy struct {
+	Config
+	savedRoots []Root
+	router     *providers.Router
+	engine     *tools.Engine
+	paths      map[string]string
+}
+
+func compile(c Config, dataDir string) (*policy, error) {
+	if len(c.Models) == 0 {
+		return nil, providers.ErrConfig
+	}
+	router, err := providers.New(c.Models, nil)
+	if err != nil {
+		return nil, err
+	}
+	conf := tools.Config{
+		Allow:           tools.Permissions{Read: true, Write: true, Search: c.SearchURL != "", Web: true, Command: true, MCP: true},
+		PreapproveReads: true, SearchURL: c.SearchURL, Roots: map[string]string{}, Writable: map[string]bool{},
+		Commands: map[string]tools.Command{}, Servers: map[string]tools.Server{},
+	}
+	for _, r := range c.Roots {
+		path, err := filepath.EvalSymlinks(r.Path)
+		if err != nil || conf.Roots[r.ID] != "" || !filepath.IsAbs(path) {
+			return nil, ErrInvalid
+		}
+		// Never grant read or write access to the private daemon state.
+		if dataDir != "" && (within(path, dataDir) || within(dataDir, path)) {
+			return nil, ErrInvalid
+		}
+		conf.Roots[r.ID], conf.Writable[r.ID] = r.Path, r.Writable
+	}
+	for _, cmd := range c.Commands {
+		if _, ok := conf.Commands[cmd.Name]; ok {
+			return nil, ErrInvalid
+		}
+		conf.Commands[cmd.Name] = cmd.Command
+	}
+	for _, srv := range c.MCP {
+		if _, ok := conf.Servers[srv.Name]; ok {
+			return nil, ErrInvalid
+		}
+		conf.Servers[srv.Name] = srv.Server
+	}
+	engine, err := tools.New(conf)
+	if err != nil {
+		return nil, err
+	}
+	return &policy{Config: c, savedRoots: c.Roots, router: router, engine: engine, paths: conf.Roots}, nil
+}
+
+func within(root, path string) bool {
+	rel, err := filepath.Rel(root, path)
+	return err == nil && filepath.IsLocal(rel)
+}
+
+func New(s *store.Store, k *knowledge.Store, dataDir string) (*Controller, error) {
+	c := Config{
+		Models: []providers.Endpoint{{ID: "local", Name: "本地 Ollama", Kind: providers.Ollama, Model: "qwen3:8b", BaseURL: "http://127.0.0.1:11434"}},
+		Roots:  []Root{}, Commands: []Command{}, MCP: []Server{},
+	}
+	var raw []byte
+	err := s.DB.QueryRow(`SELECT config FROM settings WHERE id=1`).Scan(&raw)
+	if err == nil {
+		err = json.Unmarshal(raw, &c)
+	}
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return nil, err
+	}
+	// A disconnected drive must not lock the user out of the local controls.
+	// Keep the saved entry editable but don't advertise or reactivate it
+	// until a new configuration is validated or the daemon restarts.
+	saved := c.Roots
+	c.Roots = []Root{}
+	for _, r := range saved {
+		if info, e := os.Lstat(r.Path); e == nil && info.IsDir() {
+			c.Roots = append(c.Roots, r)
+		}
+	}
+	p, err := compile(c, dataDir)
+	if err != nil {
+		return nil, err
+	}
+	p.savedRoots = saved
+	return &Controller{store: s, Knowledge: k, dir: dataDir, policy: p, jobs: map[string]*job{}}, nil
+}
+
+func (c *Controller) Config() Config {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.policy.Config
+}
+
+func (c *Controller) SavedConfig() Config {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	cfg := c.policy.Config
+	cfg.Roots = c.policy.savedRoots
+	return cfg
+}
+
+func (c *Controller) Configure(ctx context.Context, cfg Config) error {
+	p, err := compile(cfg, c.dir)
+	if err != nil {
+		return err
+	}
+	raw, err := json.Marshal(cfg)
+	if err != nil {
+		return err
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closing {
+		return ErrState
+	}
+	// A change of policy invalidates every previously approved operation.
+	// Never permit a stale engine to execute under a new root binding.
+	for _, j := range c.jobs {
+		j.cancel()
+	}
+	c.stopIndex()
+	for _, root := range c.policy.savedRoots {
+		if p.paths[root.ID] != root.Path {
+			if err := c.Knowledge.Revoke(ctx, root.ID); err != nil {
+				return err
+			}
+		}
+	}
+	if _, err := c.store.DB.ExecContext(ctx, `INSERT OR REPLACE INTO settings(id,config) VALUES(1,?)`, raw); err != nil {
+		return err
+	}
+	c.policy = p
+	return nil
+}
+
+// Called under mu. Indexing never needs mu to finish. Wait before revoking
+// so an old queued root cannot recreate the index under a new policy.
+func (c *Controller) stopIndex() {
+	if c.indexCancel != nil {
+		c.indexCancel()
+		<-c.indexDone
+		c.indexCancel = nil
+	}
+}
+
+func (c *Controller) Reindex(ctx context.Context) error {
+	c.mu.Lock()
+	if c.closing {
+		c.mu.Unlock()
+		return ErrState
+	}
+	c.stopIndex()
+	roots := c.policy.Roots
+	ctx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	c.indexCancel, c.indexDone = cancel, done
+	c.mu.Unlock()
+	defer close(done)
+	defer cancel()
+	for _, r := range roots {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if _, err := c.Knowledge.Index(ctx, r.ID, r.Path); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (c *Controller) Search(ctx context.Context, q string, roots []string) ([]store.Citation, error) {
+	c.mu.Lock()
+	p := c.policy
+	c.mu.Unlock()
+	out, err := p.search(ctx, c.Knowledge.Search, q, roots)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.policy != p {
+		return nil, ErrDenied
+	}
+	return out, err
+}
+
+type searchFn func(context.Context, string, map[string]string, int) ([]knowledge.Citation, error)
+
+func (p *policy) search(ctx context.Context, search searchFn, q string, roots []string) ([]store.Citation, error) {
+	allowed := map[string]string{}
+	for id, path := range p.paths {
+		if roots == nil || slices.Contains(roots, id) {
+			allowed[id] = path
+		}
+	}
+	results, err := search(ctx, q, allowed, 8)
+	out := []store.Citation{}
+	for _, r := range results {
+		out = append(out, store.Citation{Root: r.Root, Path: r.Path, Text: r.Text, Paragraph: r.Paragraph})
+	}
+	return out, err
+}

@@ -1,0 +1,237 @@
+package providers
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+)
+
+func chat() Request {
+	return Request{Messages: []Message{{Role: "user", Content: "hello"}}}
+}
+
+func ignore(Delta) error { return nil }
+
+func mockRouter(t *testing.T, kind Kind, handler http.HandlerFunc) *Router {
+	t.Helper()
+	e := cloud(kind)
+	var srv *httptest.Server
+	if kind == Ollama {
+		srv = httptest.NewServer(handler)
+		e.BaseURL = srv.URL
+	} else {
+		srv = httptest.NewTLSServer(handler)
+		e.BaseURL = srv.URL + "/v1/"
+	}
+	t.Cleanup(srv.Close)
+	r := mustRouter(t, []Endpoint{e}, lookupFunc(func(_ context.Context, account string) (string, error) {
+		if kind == Ollama || account != srv.URL+"/v1" {
+			t.Errorf("unexpected Keychain lookup %q", account)
+		}
+		return "test-credential", nil
+	}))
+	// Trust just the httptest server. Keep the production redirect policy.
+	r.client.Transport = srv.Client().Transport
+	return r
+}
+
+func TestProtocols(t *testing.T) {
+	for _, tc := range []struct {
+		kind         Kind
+		url          string
+		header       string
+		value        string
+		schema       string
+		historyToken string
+		stream       string
+	}{
+		{Ollama, "/api/chat", "Authorization", "", `"parameters"`, `"tool_name":"read"`,
+			`{"message":{"content":"你","thinking":"private"},"done":false}
+{"message":{"content":"好","tool_calls":[{"function":{"name":"read","arguments":{"x":1}}}]},"done":false}
+{"done":true}`},
+		{OpenAI, "/v1/chat/completions", "Authorization", "Bearer test-credential", `"parameters"`, `"tool_call_id":"call1"`,
+			`: comment
+data: {"choices":[{"delta":{"content":"你"}}]}
+
+data: {"choices":[{"delta":{"content":"好","tool_calls":[{"index":0,"id":"call1","function":{"name":"read","arguments":"{\"x\":"}}]}}]}
+
+data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"1}"}}]},"finish_reason":"tool_calls"}]}
+
+data: [DONE]
+
+`},
+		{Anthropic, "/v1/messages", "x-api-key", "test-credential", `"input_schema"`, `"tool_use_id":"tool1"`,
+			`event: content_block_start
+data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":"你"}}
+
+data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"好"}}
+
+data: {"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"tool1","name":"read","input":{}}}
+
+data: {"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"x\":"}}
+
+data: {"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"1}"}}
+
+data: {"type":"content_block_stop","index":1}
+
+data: {"type":"message_stop"}
+
+`},
+		{Gemini, "/v1/models/example-model:streamGenerateContent?alt=sse", "x-goog-api-key", "test-credential", `"functionDeclarations"`, `"thoughtSignature":"opaque"`,
+			`data: {"candidates":[{"content":{"parts":[{"text":"private","thought":true},{"text":"你"}]}}]}
+
+data: {"candidates":[
+data: {"content":{"parts":[{"text":"好"},{"thoughtSignature":"opaque","functionCall":{"name":"read","args":{"x":1}}}]},"finishReason":"STOP"}]}
+
+`},
+	} {
+		t.Run(string(tc.kind), func(t *testing.T) {
+			r := mockRouter(t, tc.kind, func(w http.ResponseWriter, request *http.Request) {
+				if request.Method != "POST" || request.URL.RequestURI() != tc.url ||
+					request.Header.Get(tc.header) != tc.value || request.Header.Get("Content-Type") != "application/json" {
+					t.Errorf("wrong request: %v %v %v", request.Method, request.URL, request.Header)
+				}
+				if tc.kind == Anthropic && request.Header.Get("anthropic-version") != "2023-06-01" {
+					t.Error("missing anthropic version")
+				}
+				data, err := io.ReadAll(request.Body)
+				body := string(data)
+				if err != nil || !json.Valid(data) || strings.Contains(body, "test-credential") ||
+					!strings.Contains(body, tc.schema) || !strings.Contains(body, "hello") || !strings.Contains(body, "helpful") {
+					t.Errorf("malformed request: %s %v", body, err)
+				}
+				if strings.Contains(body, "local-result") && !strings.Contains(body, tc.historyToken) {
+					t.Errorf("lost tool metadata: %s", body)
+				}
+				fmt.Fprint(w, tc.stream)
+			})
+			req := chat()
+			req.Messages = append([]Message{{Role: "system", Content: "helpful"}}, req.Messages...)
+			req.Tools = []Tool{{Name: "read", Schema: json.RawMessage(`{"type":"object"}`)}}
+			preview, err := r.Route(req)
+			if err != nil || (preview.ApprovalDigest == "") != (tc.kind == Ollama) {
+				t.Fatalf("wrong schema approval: %+v %v", preview, err)
+			}
+			req.Approval = preview.ApprovalDigest
+			var deltas []string
+			var calls []ToolCall
+			err = r.Stream(t.Context(), req, func(d Delta) error {
+				if d.ToolCall != nil {
+					calls = append(calls, *d.ToolCall)
+				} else {
+					deltas = append(deltas, d.Text)
+				}
+				return nil
+			})
+			if err != nil || strings.Join(deltas, ",") != "你,好" || len(calls) != 1 ||
+				calls[0].Name != "read" || calls[0].ID == "" || string(calls[0].Arguments) != `{"x":1}` {
+				t.Fatalf("stream: %v %v %v", deltas, calls, err)
+			}
+			req.Messages = append(req.Messages,
+				Message{Role: "assistant", Content: "你好", ToolCalls: calls},
+				Message{Role: "tool", ToolID: calls[0].ID, Content: "local-result"})
+			sel, err := r.Route(req)
+			if err != nil || (sel.ApprovalDigest == "") != (tc.kind == Ollama) {
+				t.Fatalf("wrong approval: %+v %v", sel, err)
+			}
+			req.Approval = sel.ApprovalDigest
+			if err := r.Stream(t.Context(), req, ignore); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestStreamingCancellation(t *testing.T) {
+	for _, kind := range []Kind{Ollama, OpenAI, Anthropic, Gemini} {
+		t.Run(string(kind), func(t *testing.T) {
+			disconnected := make(chan struct{})
+			r := mockRouter(t, kind, func(w http.ResponseWriter, req *http.Request) {
+				io.Copy(io.Discard, req.Body)
+				switch kind {
+				case Ollama:
+					fmt.Fprintln(w, `{"message":{"content":"first"}}`)
+				case OpenAI:
+					fmt.Fprint(w, "data: "+`{"choices":[{"delta":{"content":"first"}}]}`+"\n\n")
+				case Anthropic:
+					fmt.Fprint(w, "data: "+`{"type":"content_block_delta","delta":{"type":"text_delta","text":"first"}}`+"\n\n")
+				case Gemini:
+					fmt.Fprint(w, "data: "+`{"candidates":[{"content":{"parts":[{"text":"first"}]}}]}`+"\n\n")
+				}
+				w.(http.Flusher).Flush()
+				select {
+				case <-req.Context().Done():
+					close(disconnected)
+				case <-time.After(4 * time.Second):
+				}
+			})
+			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+			defer cancel()
+			err := r.Stream(ctx, chat(), func(d Delta) error {
+				// A trailing key prefix may be buffered until the next frame.
+				if d.Text == "" || !strings.HasPrefix("first", d.Text) {
+					t.Errorf("first delta: %+v", d)
+				}
+				cancel()
+				return nil
+			})
+			if !errors.Is(err, context.Canceled) {
+				t.Fatal(err)
+			}
+			select {
+			case <-disconnected:
+			case <-time.After(2 * time.Second):
+				t.Fatal("cancel did not close stream")
+			}
+		})
+	}
+}
+
+func TestDeadlineAndCallback(t *testing.T) {
+	r := mockRouter(t, Ollama, func(w http.ResponseWriter, req *http.Request) {
+		io.Copy(io.Discard, req.Body)
+		fmt.Fprintln(w, `{"message":{"content":"first"}}`)
+		w.(http.Flusher).Flush()
+		select {
+		case <-req.Context().Done():
+		case <-time.After(2 * time.Second):
+		}
+	})
+	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer cancel()
+	if err := r.Stream(ctx, chat(), ignore); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatal(err)
+	}
+	stop := errors.New("caller aborted")
+	if err := r.Stream(t.Context(), chat(), func(Delta) error { return stop }); err != stop {
+		t.Fatal(err)
+	}
+}
+
+func TestInvalidStreamsNeverEmitTools(t *testing.T) {
+	for _, tc := range []struct {
+		kind Kind
+		body string
+	}{
+		{Ollama, `{"message":{"tool_calls":[{"function":{"name":"read","arguments":{}}}]}}`},
+		{Ollama, `{"message":{"tool_calls":[{"function":{"name":"unknown","arguments":{}}}]},"done":true}`},
+		{OpenAI, `data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"read","arguments":"{"}}]}}]}` + "\n\ndata: [DONE]\n\n"},
+		{Anthropic, "data: {\"type\":\"error\"}\n\n"},
+		{Gemini, "data: {\"candidates\":[{\"finishReason\":\"SAFETY\"}]}\n\n"},
+	} {
+		out := &output{tools: []Tool{{Name: "read"}}, emit: func(Delta) error {
+			t.Fatal("invalid stream emitted a tool")
+			return nil
+		}}
+		if err := readEvents(t.Context(), strings.NewReader(tc.body), tc.kind, out); err == nil {
+			t.Errorf("%s invalid stream accepted", tc.kind)
+		}
+	}
+}

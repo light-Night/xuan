@@ -1,0 +1,280 @@
+package tools
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/json"
+	"maps"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+	"unicode/utf8"
+)
+
+// Engine holds immutable host policy and ephemeral, single-use approvals.
+// On policy replacement, cancel tasks on the old engine before switching.
+type Engine struct {
+	cfg     Config
+	roots   map[string]os.FileInfo
+	files   sync.Mutex
+	mu      sync.Mutex
+	pending map[string]pending
+}
+
+type pending struct {
+	device, task string
+	ctx          context.Context
+	expires      time.Time
+	decision     chan bool
+}
+
+func New(c Config) (*Engine, error) {
+	if c.MaxBytes == 0 {
+		c.MaxBytes = 128 << 10
+	}
+	if c.Timeout == 0 {
+		c.Timeout = 15 * time.Second
+	}
+	if c.ApprovalTTL == 0 {
+		c.ApprovalTTL = 2 * time.Minute
+	}
+	if c.MaxBytes < 1 || c.MaxBytes > 8<<20 || c.Timeout < 0 || c.ApprovalTTL < 0 {
+		return nil, ErrInvalid
+	}
+	c.Allow.Roots = slices.Clone(c.Allow.Roots)
+	c.Allow.Commands = slices.Clone(c.Allow.Commands)
+	c.Allow.Tools = slices.Clone(c.Allow.Tools)
+	c.Roots = maps.Clone(c.Roots)
+	c.Writable = maps.Clone(c.Writable)
+	roots := make(map[string]os.FileInfo)
+	for name, dir := range c.Roots {
+		if !validName(name) || !filepath.IsAbs(dir) || filepath.Clean(dir) == "/" {
+			return nil, ErrInvalid
+		}
+		info, err := os.Lstat(dir)
+		if err != nil || !info.IsDir() {
+			return nil, ErrInvalid
+		}
+		roots[name] = info
+	}
+	if c.SearchURL != "" && !serviceURL(c.SearchURL) {
+		return nil, ErrInvalid
+	}
+	c.Commands = maps.Clone(c.Commands)
+	for name, cmd := range c.Commands {
+		if !validName(name) || !safeCommand(cmd) {
+			return nil, ErrInvalid
+		}
+		cmd.Args = slices.Clone(cmd.Args)
+		c.Commands[name] = cmd
+	}
+	c.Servers = maps.Clone(c.Servers)
+	for name, server := range c.Servers {
+		if !validName(name) || !serviceURL(server.URL) {
+			return nil, ErrInvalid
+		}
+		for _, tool := range server.Tools {
+			if !validName(tool) {
+				return nil, ErrInvalid
+			}
+		}
+		server.Tools = slices.Clone(server.Tools)
+		c.Servers[name] = server
+	}
+	return &Engine{cfg: c, roots: roots, pending: make(map[string]pending)}, nil
+}
+
+func validText(s string) bool {
+	return utf8.ValidString(s) && !strings.ContainsRune(s, 0)
+}
+
+func validName(s string) bool {
+	return s != "" && len(s) <= 128 && validText(s) && !strings.ContainsAny(s, "/\\\r\n")
+}
+
+func contains(list []string, s string) bool {
+	return list == nil || slices.Contains(list, s)
+}
+
+func (p Permissions) allows(c Call) bool {
+	switch c.Kind {
+	case Read:
+		return p.Read && contains(p.Roots, c.Root)
+	case Write:
+		return p.Write && contains(p.Roots, c.Root)
+	case Web:
+		return p.Web
+	case Search:
+		return p.Search
+	case CommandKind:
+		return p.Command && contains(p.Commands, c.Name)
+	case MCP:
+		return p.MCP && contains(p.Tools, c.Server+"/"+c.Name)
+	}
+	return false
+}
+
+func (c Call) clone() Call {
+	c.Args = slices.Clone(c.Args)
+	c.Arguments = slices.Clone(c.Arguments)
+	return c
+}
+
+// Decide consumes a pending approval for the initiating device and task only.
+// The caller must derive deviceID from the authenticated session.
+func (e *Engine) Decide(deviceID, taskID, approvalID string, approve bool) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	p, ok := e.pending[approvalID]
+	if !ok || p.device != deviceID || p.task != taskID {
+		return ErrDenied
+	}
+	delete(e.pending, approvalID)
+	if p.ctx.Err() != nil || !time.Now().Before(p.expires) {
+		return ErrExpired
+	}
+	p.decision <- approve
+	return nil
+}
+
+func (e *Engine) consent(ctx context.Context, a Approval, publish func(Approval)) error {
+	if publish == nil {
+		return ErrDenied
+	}
+	a.ID = rand.Text()
+	a.ExpiresAt = time.Now().Add(e.cfg.ApprovalTTL)
+	p := pending{a.DeviceID, a.TaskID, ctx, a.ExpiresAt, make(chan bool, 1)}
+	e.mu.Lock()
+	e.pending[a.ID] = p
+	e.mu.Unlock()
+	defer func() {
+		e.mu.Lock()
+		delete(e.pending, a.ID)
+		e.mu.Unlock()
+	}()
+	publish(a)
+	timer := time.NewTimer(time.Until(p.expires))
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case approved := <-p.decision:
+		if !time.Now().Before(p.expires) {
+			return ErrExpired
+		}
+		if !approved {
+			return ErrDenied
+		}
+		return nil
+	case <-timer.C:
+		return ErrExpired
+	}
+}
+
+func (s Scope) check(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if s.DeviceID == "" || s.TaskID == "" || s.Authorized == nil || !s.Authorized() {
+		return ErrDenied
+	}
+	return ctx.Err()
+}
+
+// Execute blocks until completion, denial, expiry or cancellation. onApproval
+// must publish promptly; it may call Decide synchronously. Only this captured
+// copy of the inputs can execute. No network or process starts before consent.
+func (e *Engine) Execute(ctx context.Context, s Scope, c Call, onApproval func(Approval)) (Result, error) {
+	if err := s.check(ctx); err != nil {
+		return Result{}, err
+	}
+	c = c.clone()
+	if !e.cfg.Allow.allows(c) || !s.Device.allows(c) || !s.Task.allows(c) ||
+		(s.LocalOnly && c.Kind != Read && c.Kind != Write) {
+		return Result{}, ErrDenied
+	}
+	a := Approval{Call: c.clone(), Kind: c.Kind, DeviceID: s.DeviceID, TaskID: s.TaskID}
+	var before snapshot
+	switch c.Kind {
+	case Read, Write:
+		if e.roots[c.Root] == nil || s.Task.Roots == nil || c.Kind == Write && !e.cfg.Writable[c.Root] {
+			return Result{}, ErrDenied
+		}
+		a.Target = c.Root + "/" + c.Path
+		if c.Kind == Write {
+			var err error
+			before, a.Diff, err = e.preview(s, c)
+			if err != nil {
+				return Result{}, err
+			}
+			a.Detail = a.Diff
+		} else if !e.cfg.PreapproveReads {
+			dir, err := e.parent(c)
+			if err != nil {
+				return Result{}, err
+			}
+			before, err = version(dir, c)
+			dir.Close()
+			if err != nil {
+				return Result{}, err
+			}
+		}
+	case Web:
+		if err := webURL(c.URL); err != nil {
+			return Result{}, err
+		}
+		a.Target, a.Detail = c.URL, c.URL
+	case Search:
+		if e.cfg.SearchURL == "" {
+			return Result{}, ErrDenied
+		}
+		if strings.TrimSpace(c.Query) == "" || len(c.Query) > 4096 || !validText(c.Query) {
+			return Result{}, ErrInvalid
+		}
+		a.Target, a.Detail = e.cfg.SearchURL, c.Query
+	case CommandKind:
+		cmd, ok := e.cfg.Commands[c.Name]
+		if !ok || !cmd.matches(c.Args) {
+			return Result{}, ErrDenied
+		}
+		args, _ := json.Marshal(append([]string{cmd.Path}, c.Args...))
+		a.Target, a.Detail = cmd.Path, string(args)
+	case MCP:
+		server, ok := e.cfg.Servers[c.Server]
+		if !ok || !slices.Contains(server.Tools, c.Name) {
+			return Result{}, ErrDenied
+		}
+		if err := validateArguments(c.Arguments, e.cfg.MaxBytes); err != nil {
+			return Result{}, err
+		}
+		a.Target, a.Detail = server.URL+" "+c.Name, string(c.Arguments)
+	}
+	a.Summary = c.Kind + " " + a.Target
+	if c.Kind != Read || !e.cfg.PreapproveReads {
+		if err := s.check(ctx); err != nil {
+			return Result{}, err
+		}
+		if err := e.consent(ctx, a, onApproval); err != nil {
+			return Result{}, err
+		}
+	}
+	run, cancel := context.WithTimeout(ctx, e.cfg.Timeout)
+	defer cancel()
+	if err := s.check(run); err != nil {
+		return Result{}, err
+	}
+	switch c.Kind {
+	case Read, Write:
+		return e.file(run, s, c, before)
+	case Web, Search:
+		return e.fetch(run, s, c)
+	case CommandKind:
+		return e.runCommand(run, c)
+	case MCP:
+		return e.callMCP(run, s, c)
+	}
+	return Result{}, ErrDenied
+}
