@@ -25,6 +25,16 @@ Task `approval` null when absent or viewed by a different device. Status `planne
 
 The model-facing tools are `read(root,path)`, `write(root,path,content)`, `search(query)`, `web(url)`, `command(name,args)` and `mcp(server,name,arguments)`. File paths are relative to a root ID. Only the selected, authorized tools are advertised. Approvals last two minutes and are not restored after restart. An interrupted task is never resumed automatically; verify external effects before retrying.
 
+### Projects
+
+Paired browsers with `read` share available projects in the Mac's SQLite database. Projects are immutable references to existing folders, not additional grants. The browser uses a root ID from `/api/session` and a slash-separated relative path, never the absolute Mac path.
+
+* POST `/api/folders` `{"root":"notes","path":""}` → `{"folders":["spring",…],"binding":"…"}`. Empty path selects the root. Repeat with `path:"spring"` to enter a subdirectory. Only immediate directories are listed; absolute paths, dot components, backslashes and symlink selections are rejected. Send the opaque binding for the **current** folder when creating the project. It detects stale selections and is not a credential.
+* POST `/api/projects` `{"name":"Spring","root":"notes","path":"spring","binding":"…"}` → Project `{"id":"…","name":"Spring","root":"notes","path":"spring"}`. Name must be nonblank, at most 64 characters after trimming. GET `/api/projects` → `{"projects":[Project,…]}`, newest first, excluding unavailable or rebound folders.
+* POST `/api/tasks` may specify `projectId` together with `permissions` including `read` and `roots` containing only that project's root ID. Returned Task snapshots include `project` for project chats. Continuations inherit it and cannot change projects. Both planning and execution validate the binding and host policy. Ordinary chats omit `projectId`.
+
+Project retrieval filters the index before ranking and verifies sources within the project. Citation paths returned to browsers remain root-relative; model file arguments are project-relative under that same root ID. Write previews identify the full root-relative target. Project commands use a pinned folder descriptor as cwd. Command templates, per-operation consent, local-only mode and device permissions are unchanged. This scope does not sandbox an external MCP service or restrict separately authorized browser-wide knowledge searches.
+
 ## Local admin only
 
 * GET `/admin/status` → `{"url":"http://127.0.0.1:8787","origin":"","remote":false}`. POST `/admin/remote` `{"enabled":false}` (HTTPS off by default).
