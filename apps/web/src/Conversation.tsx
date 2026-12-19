@@ -5,7 +5,7 @@ import {
   Check, ChevronDown, CornerLeftUp, FileClock, ListChecks, LoaderCircle,
   Play, Plus, ShieldAlert, Square, X,
 } from 'lucide-react'
-import { describeError, errorText, formatTime, grants, statuses, taskPath, type Audit, type Client, type Task } from './api'
+import { describeError, errorText, formatTime, grants, projectPath, statuses, taskPath, type Audit, type Client, type Task } from './api'
 import { Citations, CopyButton, Countdown, ErrorNote, Modal } from './Shared'
 import { Composer } from './Composer'
 import type { PageProps } from './Workspace'
@@ -139,7 +139,8 @@ export function Conversation({ task, tasks, api, session, ready, created, open }
         <div className="tags">
           {task.permissions?.map(p => <span key={p}>{grants[p] ?? p}</span>)}
           {task.useMemory && <span>使用记忆</span>}
-          {task.roots?.map(id => <span key={id}>{session.roots.find(r => r.id === id)?.name ?? id}</span>)}
+          {task.project ? <span>项目：{task.project.name} · {projectPath(session, task.project)}</span>
+            : task.roots?.map(id => <span key={id}>{session.roots.find(r => r.id === id)?.name ?? id}</span>)}
         </div>
         {active && !owner && <p className="hint">由其他设备发起，请在原设备上操作。</p>}
         {planned && owner

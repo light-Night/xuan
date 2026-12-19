@@ -77,6 +77,41 @@ it('keeps foreign tasks read-only and does not fetch remote content from answers
   expect(screen.getByTestId('answer').querySelector('img')).toBeNull()
 })
 
+it('explains how to enable project folders without requesting a listing from a chat-only device', () => {
+  const api = vi.fn()
+  const restricted = { ...session, device: { ...session.device, permissions: ['chat'] } }
+  render(<Composer api={api} session={restricted} ready created={vi.fn()} />)
+  fireEvent.click(screen.getByText('新建项目'))
+  expect(screen.getByRole('dialog').textContent).toContain('读取与检索')
+  expect(api).not.toHaveBeenCalled()
+})
+
+it('discards stale folder results and submits the current folder binding only', async () => {
+  const project = { id: 'p', name: '项目', root: 'notes', path: '' }
+  const api = vi.fn()
+    .mockResolvedValueOnce({ folders: ['旧目录'], binding: 'initial' })
+    .mockReturnValueOnce(new Promise(() => {}))
+    .mockResolvedValueOnce({ folders: [], binding: 'current' })
+    .mockResolvedValueOnce(project)
+    .mockResolvedValueOnce(task)
+  render(<Composer api={api} session={session} ready created={vi.fn()} />)
+  fireEvent.click(screen.getByText('新建项目'))
+  fireEvent.change(screen.getByLabelText('项目名称'), { target: { value: '项目' } })
+  fireEvent.click(screen.getByText('笔记'))
+  fireEvent.click(await screen.findByText('旧目录'))
+  expect(screen.getByText('创建并使用')).toHaveProperty('disabled', true)
+  fireEvent.click(screen.getByText('笔记'))
+  await screen.findByText(/没有子文件夹/)
+  fireEvent.click(screen.getByText('创建并使用'))
+  await screen.findByText('切回普通会话')
+  expect(api).toHaveBeenCalledWith('projects', 'POST', { name: '项目', root: 'notes', path: '', binding: 'current' })
+  fireEvent.change(screen.getByTestId('prompt'), { target: { value: '测试' } })
+  fireEvent.click(screen.getByTestId('create'))
+  await waitFor(() => expect(api).toHaveBeenCalledWith('tasks', 'POST', expect.objectContaining({
+    projectId: 'p', roots: ['notes'], permissions: ['read'],
+  })))
+})
+
 it('binds a decision to the current approval and disables expired requests', async () => {
   const api = vi.fn().mockResolvedValue({ ok: true })
   const approval = {

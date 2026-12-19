@@ -6,6 +6,11 @@ export type Session = {
   models: Model[]
   roots: { id: string; name: string; writable?: boolean }[]
 }
+export type Project = { id: string; name: string; root: string; path: string }
+export function projectPath(session: Session, project: Project) {
+  const root = session.roots.find(r => r.id === project.root)
+  return [root?.name || project.root, project.path].filter(Boolean).join('/')
+}
 export type Citation = { root: string; path: string; paragraph: number; text: string }
 export type Memory = { id: string; text: string }
 export type Audit = { seq: number; at: string; type: string; summary: string }
@@ -23,6 +28,7 @@ export type TaskSpec = {
 }
 export type Task = TaskSpec & {
   id: string
+  project?: Project
   deviceId: string
   steps: string[]
   status: Status

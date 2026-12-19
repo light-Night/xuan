@@ -3,7 +3,8 @@ import {
   ArrowUp, ChevronDown, FilePenLine, Folder, Lightbulb, ListChecks, LoaderCircle,
   LockKeyhole, Orbit, ShieldCheck, SlidersHorizontal,
 } from 'lucide-react'
-import { errorText, grants, type Task } from './api'
+import { errorText, grants, projectPath, type Project, type Task } from './api'
+import { Projects } from './Projects'
 import { ErrorNote, Modal } from './Shared'
 import type { PageProps } from './Workspace'
 
@@ -29,20 +30,31 @@ export function Composer({ api, session, parent, ready, created }: Props) {
   const [localOnly, setLocal] = useState(parent?.localOnly ?? true)
   const [permissions, setPermissions] = useState<string[]>(parent?.permissions ?? [])
   const [roots, setRoots] = useState<string[]>(parent?.roots ?? [])
+  const [project, setProject] = useState(parent?.project)
   const [useMemory, setMemory] = useState(parent?.useMemory ?? false)
   const [selected, setSelected] = useState(parent?.model ?? '')
   const can = (name: string) => session.device.permissions.includes(name)
-  const fixed = (name: string) => parent?.permissions?.includes(name)
+  const fixed = (name: string) => parent?.permissions?.includes(name) || (!!project && name === 'read')
   const models = session.models.filter(m => m.local || can('cloud'))
   const available = models.filter(m => !localOnly || m.local)
   const model = available.find(m => m.id === selected) ?? available.find(m => m.local) ?? available[0]
   const files = permissions.includes('read') || permissions.includes('write')
   const activeRoots = files ? roots.filter(id => session.roots.some(r => r.id === id)) : []
   const count = permissions.length + Number(useMemory)
-  const rootIssue = files && !activeRoots.length
+  const rootIssue = project && !activeRoots.length
+    ? '项目文件夹不可用，请在 Mac 上检查授权或新建会话。'
+    : files && !activeRoots.length
     ? (session.roots.length ? '请选择至少一个目录。' : '请先在 Mac 上授权目录。')
     : permissions.includes('write') && !session.roots.some(r => activeRoots.includes(r.id) && r.writable !== false)
       ? '请选择至少一个可写目录。' : ''
+
+  function chooseProject(next?: Project) {
+    setProject(next)
+    setRoots(next ? [next.root] : [])
+    const other = permissions.filter(p => p !== 'read' && p !== 'write')
+    setPermissions(next ? [...other, 'read'] : other)
+    setError('')
+  }
 
   async function submit(e: FormEvent) {
     e.preventDefault()
@@ -54,6 +66,7 @@ export function Composer({ api, session, parent, ready, created }: Props) {
       const task = await api<Task>('tasks', 'POST', {
         prompt: prompt.trim(), parentId: parent?.id || '', model: model.id, localOnly,
         permissions, roots: activeRoots, useMemory,
+        ...(project && { projectId: project.id }),
       })
       created(task)
     } catch (e) {
@@ -77,6 +90,7 @@ export function Composer({ api, session, parent, ready, created }: Props) {
         <h1>今天想做些什么？</h1>
         <p>告诉我你的目标，确认计划后再开始执行。</p>
       </div>}
+      {!parent && <Projects api={api} session={session} project={project} choose={chooseProject} disabled={busy || !ready} />}
       <form className="composer" onSubmit={submit}>
         <textarea name="prompt" aria-label="任务描述" data-testid="prompt"
           ref={textarea} rows={parent ? 1 : 3} value={prompt} disabled={busy}
@@ -135,7 +149,8 @@ export function Composer({ api, session, parent, ready, created }: Props) {
           {['read', 'write', 'network', 'command', 'mcp'].map(p =>
             <label key={p}>
               <input type="checkbox" data-testid={`permission-${p}`} checked={permissions.includes(p)}
-                disabled={!can(p) || fixed(p) || (localOnly && external.includes(p))}
+                disabled={!can(p) || fixed(p) || (localOnly && external.includes(p)) ||
+                  (p === 'write' && !!project && !session.roots.find(r => r.id === project.root)?.writable)}
                 onChange={() => setPermissions(toggle(permissions, p))} />
               {grants[p]}
             </label>)}
@@ -143,13 +158,14 @@ export function Composer({ api, session, parent, ready, created }: Props) {
             disabled={!can('memory') || parent?.useMemory} onChange={() => setMemory(!useMemory)} />使用记忆</label>
         </div>
         {files && <>
-          <h3><Folder />选择目录</h3>
-          <div className="checks">
+          <h3><Folder />{project ? '项目文件夹' : '选择目录'}</h3>
+          {project ? <p className="hint">{project.name} · {projectPath(session, project)}（仅限此文件夹及其子目录）</p>
+          : <div className="checks">
             {session.roots.map(r => <label key={r.id}>
               <input type="checkbox" data-testid={`root-${r.id}`} checked={activeRoots.includes(r.id)}
                 onChange={() => setRoots(toggle(roots, r.id))} />{r.name}{r.writable === false && '（只读）'}
             </label>)}
-          </div>
+          </div>}
           {rootIssue && <p className="hint">{rootIssue}</p>}
         </>}
         <p className="hint">未获设备授权的选项不可用。敏感操作在执行前需要单独审批。</p>

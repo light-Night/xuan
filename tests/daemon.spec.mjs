@@ -1,5 +1,5 @@
 import { expect } from '@playwright/test'
-import { readFile, writeFile } from 'node:fs/promises'
+import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { test, source, summary } from './fixtures/xuan.mjs'
 
@@ -38,6 +38,38 @@ test('confirmed memory CRUD and Chinese search track the authorized directory', 
   xuan.admin('PUT', 'config', { ...xuan.config, roots: [] })
   expect((await api('GET', query)).citations).toEqual([])
   expect(xuan.model.requests).toHaveLength(0)
+})
+
+test('project tools read relative to the selected folder and commands still require approval', async ({ request, xuan }) => {
+  const { api } = await pair(request, xuan, ['chat', 'read', 'command'])
+  await mkdir(join(xuan.notes, 'spring'))
+  await writeFile(join(xuan.notes, 'spring', 'meeting.md'), 'inside project')
+  xuan.admin('PUT', 'config', {
+    ...xuan.config, commands: [{ name: 'say', path: '/bin/echo', args: ['{text}'] }],
+  })
+  const folder = { root: 'notes', path: 'spring' }
+  const { binding } = await api('POST', 'folders', folder)
+  const project = await api('POST', 'projects', { name: 'Spring', ...folder, binding })
+  expect(project).toEqual({ ...folder, name: 'Spring', id: expect.any(String) })
+  xuan.model.enqueue({ tool: { name: 'read', arguments: { root: 'notes', path: 'meeting.md' } } })
+  xuan.model.enqueue({ tool: { name: 'command', arguments: { name: 'say', args: ['test'] } } })
+  xuan.model.enqueue({ chunks: ['done'] })
+  const task = await api('POST', 'tasks', {
+    prompt: 'read then echo', projectId: project.id, roots: ['notes'], permissions: ['read', 'command'], localOnly: false,
+  })
+  expect(task.project).toEqual(project)
+  const path = `tasks/${task.id}`
+  await api('POST', `${path}/run`, {})
+  await expect.poll(async () => (await api('GET', path)).status).toBe('waiting')
+  expect(xuan.model.requests[1].body.messages.at(-1).content).toBe('inside project')
+  const { approval } = await api('GET', path)
+  expect(approval.kind).toBe('command')
+  expect(approval.detail).toContain('工作目录：notes/spring')
+  await api('POST', `${path}/approve`, { id: approval.id, allow: true })
+  await expect.poll(async () => (await api('GET', path)).status).toBe('completed')
+  expect(xuan.model.requests[2].body.messages.at(-1).content).toBe('test\n')
+  xuan.admin('PUT', 'config', { ...xuan.config, roots: [] })
+  expect(await api('GET', 'projects')).toEqual({ projects: [] })
 })
 
 async function proposeWrite(api, xuan) {

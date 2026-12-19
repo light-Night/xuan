@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import {
-  BookOpen, Brain, ChevronUp, Ellipsis, History, LogOut, Menu, MessageSquare,
+  BookOpen, Brain, ChevronUp, Ellipsis, FolderOpen, History, LogOut, Menu, MessageSquare,
   MonitorSmartphone, PanelLeft, Plus, ShieldCheck, X,
 } from 'lucide-react'
 import { createClient, errorText, grants, statuses, type Client, type Session, type Task } from './api'
@@ -81,8 +81,8 @@ export function Workspace({ session, refresh, unpair }: {
       {!tasks.length && <p className="hint">暂无会话</p>}
       {tasks.map(task => <button key={task.id} aria-current={current === task ? 'page' : undefined}
         title={task.prompt} onClick={() => open(task)}>
-        <MessageSquare />
-        <span className="truncate">{task.prompt}</span>
+        {task.project ? <FolderOpen /> : <MessageSquare />}
+        <span className="truncate">{task.project && <small className="truncate">{task.project.name}</small>}{task.prompt}</span>
         {task.status !== 'completed' &&
           <span className={`dot ${task.status}`} title={statuses[task.status]} aria-label={statuses[task.status]} />}
       </button>)}
