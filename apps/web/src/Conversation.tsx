@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import Markdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import {
-  Check, ChevronDown, CornerLeftUp, FileClock, ListChecks, LoaderCircle,
+  Check, ChevronDown, CornerLeftUp, FileClock, FolderOpen, ListChecks, LoaderCircle,
   Play, Plus, ShieldAlert, Square, X,
 } from 'lucide-react'
 import { describeError, errorText, formatTime, grants, projectPath, statuses, taskPath, type Audit, type Client, type Task } from './api'
@@ -136,11 +136,13 @@ export function Conversation({ task, tasks, api, session, ready, created, open }
           <span>{model?.model || task.model} · {task.localOnly ? '仅本地' : '允许外部访问'}</span>
         </div>
         <p className="reason">{task.reason}</p>
+        {task.project && <p className="chosen-folder" data-testid="project-context">
+          <FolderOpen />项目：{task.project.name} · {projectPath(session, task.project)}
+        </p>}
         <div className="tags">
           {task.permissions?.map(p => <span key={p}>{grants[p] ?? p}</span>)}
           {task.useMemory && <span>使用记忆</span>}
-          {task.project ? <span>项目：{task.project.name} · {projectPath(session, task.project)}</span>
-            : task.roots?.map(id => <span key={id}>{session.roots.find(r => r.id === id)?.name ?? id}</span>)}
+          {!task.project && task.roots?.map(id => <span key={id}>{session.roots.find(r => r.id === id)?.name ?? id}</span>)}
         </div>
         {active && !owner && <p className="hint">由其他设备发起，请在原设备上操作。</p>}
         {planned && owner
