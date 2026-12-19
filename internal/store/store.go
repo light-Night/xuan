@@ -16,6 +16,7 @@ type Task struct {
 	ID          string     `json:"id"`
 	DeviceID    string     `json:"deviceId"`
 	ParentID    string     `json:"parentId"`
+	Project     *Project   `json:"project,omitempty"`
 	Prompt      string     `json:"prompt"`
 	Model       string     `json:"model"`
 	LocalOnly   bool       `json:"localOnly"`
@@ -80,6 +81,10 @@ func Open(path string) (*Store, error) {
 		PRAGMA journal_mode=WAL;
 		PRAGMA busy_timeout=5000;
 		CREATE TABLE IF NOT EXISTS tasks(id TEXT PRIMARY KEY, snapshot BLOB NOT NULL);
+		CREATE TABLE IF NOT EXISTS projects(
+			id TEXT PRIMARY KEY, name TEXT NOT NULL, root TEXT NOT NULL,
+			path TEXT NOT NULL, binding TEXT NOT NULL
+		);
 		CREATE TABLE IF NOT EXISTS events(
 			seq INTEGER PRIMARY KEY AUTOINCREMENT, task TEXT NOT NULL, payload BLOB NOT NULL
 		);
@@ -122,6 +127,45 @@ func (s *Store) Get(ctx context.Context, id string) (t Task, err error) {
 		err = json.Unmarshal(data, &t)
 	}
 	return
+}
+
+// A task keeps a display snapshot. Only the projects table holds the directory
+// binding, which must be checked against the current host policy on reuse.
+type Project struct {
+	ID      string `json:"id"`
+	Name    string `json:"name"`
+	Root    string `json:"root"`
+	Path    string `json:"path"`
+	Binding string `json:"-"`
+}
+
+func (s *Store) CreateProject(ctx context.Context, p Project) error {
+	_, err := s.DB.ExecContext(ctx, `INSERT INTO projects(id,name,root,path,binding) VALUES(?,?,?,?,?)`,
+		p.ID, p.Name, p.Root, p.Path, p.Binding)
+	return err
+}
+
+func (s *Store) Project(ctx context.Context, id string) (p Project, err error) {
+	err = s.DB.QueryRowContext(ctx, `SELECT id,name,root,path,binding FROM projects WHERE id=?`, id).
+		Scan(&p.ID, &p.Name, &p.Root, &p.Path, &p.Binding)
+	return
+}
+
+func (s *Store) Projects(ctx context.Context) ([]Project, error) {
+	rows, err := s.DB.QueryContext(ctx, `SELECT id,name,root,path,binding FROM projects ORDER BY rowid DESC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []Project{}
+	for rows.Next() {
+		var p Project
+		if err := rows.Scan(&p.ID, &p.Name, &p.Root, &p.Path, &p.Binding); err != nil {
+			return nil, err
+		}
+		out = append(out, p)
+	}
+	return out, rows.Err()
 }
 
 // List returns a consistent stream cursor; no change can slip between

@@ -102,6 +102,7 @@ type Config struct {
 type Scope struct {
 	DeviceID, TaskID string
 	Device, Task     Permissions
+	Workdir          *Folder
 	LocalOnly        bool
 	Authorized       func() bool
 }

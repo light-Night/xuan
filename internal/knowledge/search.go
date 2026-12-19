@@ -30,16 +30,28 @@ func (s *Store) Search(ctx context.Context, query string, allowedRoots map[strin
 	if err != nil {
 		return nil, err
 	}
-	return s.search(ctx, expr, allowedRoots, limit)
+	return s.search(ctx, expr, allowedRoots, limit, nil, "")
 }
 
 // SearchPrompt ranks partial matches for natural-language task prompts,
 // unlike Search which requires all of the supplied literal terms to match.
 func (s *Store) SearchPrompt(ctx context.Context, prompt string, allowedRoots map[string]string, limit int) ([]Citation, error) {
-	return s.search(ctx, promptExpr(prompt), allowedRoots, limit)
+	return s.search(ctx, promptExpr(prompt), allowedRoots, limit, nil, "")
 }
 
-func (s *Store) search(ctx context.Context, expr string, allowedRoots map[string]string, limit int) ([]Citation, error) {
+// SearchProject verifies indexed text through the same pinned project directory
+// as file tools. Never follow a changed link from the project into a sibling.
+func (s *Store) SearchProject(ctx context.Context, prompt, id, rootPath, rel string, dir *os.Root, limit int) ([]Citation, error) {
+	if dir == nil {
+		return nil, ErrInvalid
+	}
+	if rel != "" {
+		rel += "/"
+	}
+	return s.search(ctx, promptExpr(prompt), map[string]string{id: rootPath}, limit, dir, rel)
+}
+
+func (s *Store) search(ctx context.Context, expr string, allowedRoots map[string]string, limit int, dir *os.Root, prefix string) ([]Citation, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -73,8 +85,13 @@ func (s *Store) search(ctx context.Context, expr string, allowedRoots map[string
 	// Filter before ranking/limiting. Reusing an ID for a different directory
 	// does not confer access to a snapshot of the old directory.
 	stmt := `SELECT root, dir, path, paragraph, text, digest FROM knowledge_fts
-		WHERE knowledge_fts MATCH ? AND (root,dir) IN (VALUES ` + strings.Join(pairs, ",") + `)
-		ORDER BY rank, rowid LIMIT ? OFFSET ?`
+		WHERE knowledge_fts MATCH ? AND (root,dir) IN (VALUES ` + strings.Join(pairs, ",") + `)`
+	if prefix != "" {
+		// Exact slash boundary; '%' and '_' in folder names are literal.
+		stmt += ` AND substr(path,1,length(?))=?`
+		args = append(args, prefix, prefix)
+	}
+	stmt += ` ORDER BY rank, rowid LIMIT ? OFFSET ?`
 	type source struct {
 		root, path, digest string
 	}
@@ -97,7 +114,7 @@ func (s *Store) search(ctx context.Context, expr string, allowedRoots map[string
 			file := source{c.Root, c.Path, string(c.digest)}
 			loc := location{file, c.Paragraph}
 			if _, ok := verified[file]; !ok {
-				verified[file] = c.current()
+				verified[file] = c.current(dir, prefix)
 			}
 			if verified[file] && !seen[loc] {
 				seen[loc] = true
@@ -146,13 +163,16 @@ func (s *Store) candidates(ctx context.Context, stmt string, args ...any) ([]can
 
 // A deleted, unreadable or modified source must not expose stale text between
 // reindexes. A digest also detects same-size edits with unchanged timestamps.
-func (c candidate) current() bool {
-	root, err := os.OpenRoot(c.dir)
-	if err != nil {
-		return false
+func (c candidate) current(root *os.Root, prefix string) bool {
+	if root == nil {
+		var err error
+		root, err = os.OpenRoot(c.dir)
+		if err != nil {
+			return false
+		}
+		defer root.Close()
 	}
-	defer root.Close()
-	data, err := readDocument(root, c.Path)
+	data, err := readDocument(root, strings.TrimPrefix(c.Path, prefix))
 	if err != nil || len(data) == 0 {
 		return false
 	}

@@ -68,15 +68,52 @@ func (w *cappedOutput) Write(p []byte) (int, error) {
 	return w.buf.Write(p)
 }
 
-func (e *Engine) runCommand(ctx context.Context, c Call) (Result, error) {
+func (e *Engine) runCommand(ctx context.Context, c Call, workdir *Folder) (Result, error) {
 	cmd := e.cfg.Commands[c.Name]
-	return runProcess(ctx, cmd.Path, c.Args, e.cfg.MaxBytes)
+	if workdir == nil {
+		return runProcess(ctx, cmd.Path, c.Args, e.cfg.MaxBytes, nil)
+	}
+	dir, err := e.OpenFolder(*workdir)
+	if err != nil {
+		return Result{}, err
+	}
+	defer dir.Close()
+	fd, err := dir.Open(".")
+	if err != nil {
+		return Result{}, ErrDenied
+	}
+	defer fd.Close()
+	return runProcess(ctx, cmd.Path, c.Args, e.cfg.MaxBytes, fd)
 }
 
-func runProcess(ctx context.Context, path string, args []string, limit int64) (Result, error) {
+// Go's Cmd.Dir takes a path, which could be redirected between validation
+// and chdir. Only the child changes cwd, using the pinned directory on fd 3.
+func ExecInFolder(argv []string) error {
+	if len(argv) == 0 || !safeCommand(Command{Path: argv[0], Args: argv[1:]}) {
+		return ErrDenied
+	}
+	if err := syscall.Fchdir(3); err != nil {
+		return err
+	}
+	syscall.CloseOnExec(3)
+	return syscall.Exec(argv[0], argv, os.Environ())
+}
+
+func runProcess(ctx context.Context, path string, args []string, limit int64, dir *os.File) (Result, error) {
 	run, cancel := context.WithCancel(ctx)
 	defer cancel()
+	if dir != nil {
+		self, err := os.Executable()
+		if err != nil {
+			return Result{}, ErrFailed
+		}
+		args = append([]string{"project-command", path}, args...)
+		path = self
+	}
 	cmd := exec.CommandContext(run, path, args...)
+	if dir != nil {
+		cmd.ExtraFiles = []*os.File{dir}
+	}
 	cmd.Env = []string{"LANG=C", "TZ=UTC"}
 	cmd.Dir = "/"
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}

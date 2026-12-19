@@ -21,6 +21,7 @@ import (
 	"xuan/internal/knowledge"
 	"xuan/internal/server"
 	"xuan/internal/store"
+	"xuan/internal/tools"
 )
 
 type options struct {
@@ -28,6 +29,11 @@ type options struct {
 }
 
 func main() {
+	if len(os.Args) >= 2 && os.Args[1] == "project-command" {
+		// Child of a confirmed project command. A successful exec never returns.
+		_ = tools.ExecInFolder(os.Args[2:])
+		os.Exit(1)
+	}
 	home, err := os.UserHomeDir()
 	if err != nil {
 		log.Fatal(err)

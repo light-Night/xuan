@@ -18,19 +18,24 @@ func validPath(p string) bool {
 
 // Pin the selected parent directory during each operation. Root enforces
 // containment even if a component is swapped for a symlink during traversal.
-func (e *Engine) parent(c Call) (*os.Root, error) {
+func (e *Engine) parent(s Scope, c Call) (*os.Root, error) {
 	if !validPath(c.Path) {
 		return nil, ErrInvalid
 	}
-	root, err := os.OpenRoot(e.cfg.Roots[c.Root])
+	var root *os.Root
+	var err error
+	if s.Workdir != nil {
+		if c.Root != s.Workdir.Root {
+			return nil, ErrDenied
+		}
+		root, err = e.OpenFolder(*s.Workdir)
+	} else {
+		root, err = e.openRoot(c.Root)
+	}
 	if err != nil {
-		return nil, ErrDenied
+		return nil, err
 	}
 	defer root.Close()
-	st, err := root.Stat(".")
-	if err != nil || !os.SameFile(st, e.roots[c.Root]) {
-		return nil, ErrDenied
-	}
 	dir, err := root.OpenRoot(path.Dir(c.Path))
 	if err != nil {
 		return nil, ErrDenied
@@ -117,7 +122,7 @@ func (e *Engine) preview(s Scope, c Call) (snapshot, string, error) {
 	if !validText(c.Content) {
 		return snapshot{}, "", ErrInvalid
 	}
-	dir, err := e.parent(c)
+	dir, err := e.parent(s, c)
 	if err != nil {
 		return snapshot{}, "", err
 	}
@@ -146,7 +151,7 @@ func (e *Engine) preview(s Scope, c Call) (snapshot, string, error) {
 }
 
 func (e *Engine) file(ctx context.Context, s Scope, c Call, before snapshot) (Result, error) {
-	dir, err := e.parent(c)
+	dir, err := e.parent(s, c)
 	if err != nil {
 		return Result{}, err
 	}

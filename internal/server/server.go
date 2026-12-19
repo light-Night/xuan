@@ -82,6 +82,28 @@ func (s Server) Admin() http.Handler {
 func (s Server) Public(web fs.FS) http.Handler {
 	mux := http.NewServeMux()
 	mux.Handle("GET /api/session", endpoint(s.session))
+	mux.Handle("GET /api/projects", endpoint(func(r *http.Request, d access.Device) (any, error) {
+		projects, err := s.Agent.Projects(r.Context(), d)
+		return object{"projects": projects}, err
+	}))
+	mux.Handle("POST /api/projects", endpoint(func(r *http.Request, d access.Device) (any, error) {
+		var in agent.ProjectSpec
+		if err := decode(r, &in); err != nil {
+			return nil, err
+		}
+		return s.Agent.CreateProject(r.Context(), d, in)
+	}))
+	mux.Handle("POST /api/folders", endpoint(func(r *http.Request, d access.Device) (any, error) {
+		var in struct {
+			Root string `json:"root"`
+			Path string `json:"path"`
+		}
+		if err := decode(r, &in); err != nil {
+			return nil, err
+		}
+		names, binding, err := s.Agent.Folders(d, in.Root, in.Path)
+		return object{"folders": names, "binding": binding}, err
+	}))
 	mux.Handle("GET /api/tasks", endpoint(s.list))
 	mux.Handle("POST /api/tasks", endpoint(func(r *http.Request, d access.Device) (any, error) {
 		spec := agent.Spec{LocalOnly: true}

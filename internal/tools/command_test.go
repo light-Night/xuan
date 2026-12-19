@@ -45,18 +45,18 @@ func TestCommandPolicyAndArgumentBinding(t *testing.T) {
 
 func TestProcessLimitsAndEnvironment(t *testing.T) {
 	t.Setenv("XUAN_TEST_SECRET", "do not inherit")
-	r, err := runProcess(t.Context(), "/usr/bin/env", nil, 4096)
+	r, err := runProcess(t.Context(), "/usr/bin/env", nil, 4096, nil)
 	if err != nil || !strings.Contains(r.Text, "LANG=C") || strings.Contains(r.Text, "XUAN_TEST_SECRET") {
 		t.Fatalf("environment was not isolated: %v", err)
 	}
-	r, err = runProcess(t.Context(), "/bin/echo", []string{"too big"}, 3)
+	r, err = runProcess(t.Context(), "/bin/echo", []string{"too big"}, 3, nil)
 	if !errors.Is(err, ErrLimit) || !r.Unknown || r.Text != "" {
 		t.Fatalf("output cap: %+v %v", r, err)
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
 	defer cancel()
 	start := time.Now()
-	r, err = runProcess(ctx, "/bin/sleep", []string{"10"}, 100)
+	r, err = runProcess(ctx, "/bin/sleep", []string{"10"}, 100, nil)
 	if !errors.Is(err, context.DeadlineExceeded) || !r.Unknown || time.Since(start) > 3*time.Second {
 		t.Fatalf("command cancellation: %+v %v", r, err)
 	}

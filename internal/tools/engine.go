@@ -192,6 +192,14 @@ func (e *Engine) Execute(ctx context.Context, s Scope, c Call, onApproval func(A
 		return Result{}, err
 	}
 	c = c.clone()
+	if s.Workdir != nil {
+		f := *s.Workdir
+		s.Workdir = &f
+		read := Call{Kind: Read, Root: f.Root}
+		if s.Task.Roots == nil || !e.cfg.Allow.allows(read) || !s.Device.allows(read) || !s.Task.allows(read) {
+			return Result{}, ErrDenied
+		}
+	}
 	if !e.cfg.Allow.allows(c) || !s.Device.allows(c) || !s.Task.allows(c) ||
 		(s.LocalOnly && c.Kind != Read && c.Kind != Write) {
 		return Result{}, ErrDenied
@@ -204,6 +212,9 @@ func (e *Engine) Execute(ctx context.Context, s Scope, c Call, onApproval func(A
 			return Result{}, ErrDenied
 		}
 		a.Target = c.Root + "/" + c.Path
+		if s.Workdir != nil {
+			a.Target = s.Workdir.Label() + "/" + c.Path
+		}
 		if c.Kind == Write {
 			var err error
 			before, a.Diff, err = e.preview(s, c)
@@ -212,7 +223,7 @@ func (e *Engine) Execute(ctx context.Context, s Scope, c Call, onApproval func(A
 			}
 			a.Detail = a.Diff
 		} else if !e.cfg.PreapproveReads {
-			dir, err := e.parent(c)
+			dir, err := e.parent(s, c)
 			if err != nil {
 				return Result{}, err
 			}
@@ -242,6 +253,9 @@ func (e *Engine) Execute(ctx context.Context, s Scope, c Call, onApproval func(A
 		}
 		args, _ := json.Marshal(append([]string{cmd.Path}, c.Args...))
 		a.Target, a.Detail = cmd.Path, string(args)
+		if s.Workdir != nil {
+			a.Detail = "工作目录：" + s.Workdir.Label() + "\n" + a.Detail
+		}
 	case MCP:
 		server, ok := e.cfg.Servers[c.Server]
 		if !ok || !slices.Contains(server.Tools, c.Name) {
@@ -272,7 +286,7 @@ func (e *Engine) Execute(ctx context.Context, s Scope, c Call, onApproval func(A
 	case Web, Search:
 		return e.fetch(run, s, c)
 	case CommandKind:
-		return e.runCommand(run, c)
+		return e.runCommand(run, c, s.Workdir)
 	case MCP:
 		return e.callMCP(run, s, c)
 	}

@@ -42,10 +42,11 @@ type Controller struct {
 }
 
 type job struct {
-	ctx    context.Context
-	cancel context.CancelFunc
-	device string
-	policy *policy
+	ctx     context.Context
+	cancel  context.CancelFunc
+	device  string
+	policy  *policy
+	workdir *tools.Folder
 	// Guarded by Controller.mu. The approval is immutable once published.
 	approval *store.Approval
 	cloud    chan bool
@@ -55,6 +56,7 @@ type Spec struct {
 	Prompt      string   `json:"prompt"`
 	Model       string   `json:"model"`
 	ParentID    string   `json:"parentId"`
+	ProjectID   string   `json:"projectId"`
 	LocalOnly   bool     `json:"localOnly"`
 	Permissions []string `json:"permissions"`
 	Roots       []string `json:"roots"`
@@ -107,6 +109,14 @@ func (c *Controller) Plan(ctx context.Context, d access.Device, in Spec) (store.
 		if err != nil || prev.Status != "completed" || !Visible(d, prev) {
 			return store.Task{}, ErrDenied
 		}
+		parentProject := ""
+		if prev.Project != nil {
+			parentProject = prev.Project.ID
+		}
+		if in.ProjectID != "" && in.ProjectID != parentProject {
+			return store.Task{}, ErrDenied
+		}
+		in.ProjectID = parentProject
 		// Prevent a continuation with weaker grants from making protected
 		// history visible to another device.
 		for _, name := range prev.Permissions {
@@ -120,6 +130,9 @@ func (c *Controller) Plan(ctx context.Context, d access.Device, in Spec) (store.
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if _, err := c.bindProject(ctx, d, &t, in.ProjectID); err != nil {
+		return store.Task{}, err
+	}
 	selected, err := c.policy.selectModel(d, t)
 	if err != nil {
 		return store.Task{}, err
@@ -175,6 +188,13 @@ func (c *Controller) Run(ctx context.Context, d access.Device, id string, steps 
 		}
 		t.Steps = steps
 	}
+	var workdir *tools.Folder
+	if t.Project != nil {
+		workdir, err = c.bindProject(ctx, d, &t, t.Project.ID)
+		if err != nil {
+			return err
+		}
+	}
 	if _, err := c.policy.selectModel(d, t); err != nil {
 		return err
 	}
@@ -186,7 +206,7 @@ func (c *Controller) Run(ctx context.Context, d access.Device, id string, steps 
 		return err
 	}
 	run, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
-	j := &job{ctx: run, cancel: cancel, device: d.ID, policy: c.policy}
+	j := &job{ctx: run, cancel: cancel, device: d.ID, policy: c.policy, workdir: workdir}
 	c.jobs[id] = j
 	c.wg.Add(1)
 	go func() {
@@ -320,7 +340,7 @@ func (c *Controller) Decide(ctx context.Context, d access.Device, id, approval s
 // into audit records, the log or the browser's error response.
 func SafeError(err error) string {
 	for _, safe := range []error{
-		ErrInvalid, ErrDenied, ErrState, errLimit, errUnknown, context.DeadlineExceeded,
+		ErrInvalid, ErrDenied, ErrState, errFolder, errLimit, errUnknown, context.DeadlineExceeded,
 		providers.ErrConfig, providers.ErrRequest, providers.ErrUnavailable, providers.ErrCapabilities,
 		providers.ErrLocalOnly, providers.ErrConsent, providers.ErrKeychain, providers.ErrUpstream, providers.ErrProtocol,
 		tools.ErrDenied, tools.ErrInvalid, tools.ErrExpired, tools.ErrChanged, tools.ErrLimit, tools.ErrFailed,
