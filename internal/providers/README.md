@@ -36,7 +36,7 @@ URL 不允许有凭据、查询或片段；本地 Ollama 仅允许显式回环 I
 `false`。`contextTokens` 是总上下文预算，包含预留输出。
 
 ```json
-{"id":"local","name":"本地 Ollama","provider":"ollama","model":"qwen3:8b","url":"http://127.0.0.1:11434","capabilities":{"streaming":true,"tools":true,"cancellation":true,"contextTokens":8192}}
+{"id":"local","name":"本地 Ollama","provider":"ollama","model":"qwen3.5:9b-mlx","url":"http://127.0.0.1:11434","capabilities":{"streaming":true,"tools":true,"cancellation":true,"contextTokens":8192}}
 ```
 
 1. `providers.New(endpoints, nil)` 固定本次配置。`Route(req)` 按 `ModelID`

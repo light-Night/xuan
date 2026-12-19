@@ -21,7 +21,7 @@ struct ModelsView: View {
                         }
                     }.onChange(of: model.provider) { provider in model.url = provider.defaultURL }
                     TextField("显示名称", text: $model.name)
-                    TextField("模型名", text: $model.model, prompt: Text("例如 qwen3:8b"))
+                    TextField("模型名", text: $model.model, prompt: Text("例如 qwen3.5:9b-mlx"))
                     TextField("端点", text: $model.url)
                     if model.provider == .ollama {
                         Text("仅限本机回环 IP。请为 Ollama 启用 OLLAMA_NO_CLOUD=1。")

@@ -98,7 +98,7 @@ func within(root, path string) bool {
 
 func New(s *store.Store, k *knowledge.Store, dataDir string) (*Controller, error) {
 	c := Config{
-		Models: []providers.Endpoint{{ID: "local", Name: "本地 Ollama", Kind: providers.Ollama, Model: "qwen3:8b", BaseURL: "http://127.0.0.1:11434"}},
+		Models: []providers.Endpoint{{ID: "local", Name: "本地 Ollama", Kind: providers.Ollama, Model: "qwen3.5:9b-mlx", BaseURL: "http://127.0.0.1:11434"}},
 		Roots:  []Root{}, Commands: []Command{}, MCP: []Server{},
 	}
 	var raw []byte

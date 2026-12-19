@@ -35,7 +35,7 @@ final class CoreTests: XCTestCase {
 
     func testConfigurationRoundTrip() throws {
         let data = Data("""
-            {"models":[{"id":"local","name":"本地","provider":"ollama","model":"qwen3:8b",
+            {"models":[{"id":"local","name":"本地","provider":"ollama","model":"qwen3.5:9b-mlx",
             "url":"http://127.0.0.1:11434","capabilities":{"streaming":true,"tools":false,
             "contextTokens":512,"cancellation":true}}],"roots":null,
             "commands":[{"name":"sample","path":"/usr/bin/example","args":["{text}"]}],

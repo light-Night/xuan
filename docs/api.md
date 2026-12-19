@@ -8,7 +8,7 @@ All endpoints use JSON; 2xx success (`{"ok":true}` unless noted), errors `{"erro
 
 ## Browser
 
-Same-origin cookies, `Content-Type: application/json` and `Origin` on POST/PUT/DELETE. Include `X-CSRF-Token: <csrf>` for mutations except pairing. GET `/api/session` → `{"device":{"id":"…","name":"…","permissions":["chat","read","write","network","command","mcp","cloud","memory"]},"csrf":"…","models":[{"id":"local","name":"Local","provider":"ollama","model":"qwen3:8b","local":true}],"roots":[{"id":"notes","name":"Notes"}]}`; 401 unpaired. `chat` required for all paired endpoints.
+Same-origin cookies, `Content-Type: application/json` and `Origin` on POST/PUT/DELETE. Include `X-CSRF-Token: <csrf>` for mutations except pairing. GET `/api/session` → `{"device":{"id":"…","name":"…","permissions":["chat","read","write","network","command","mcp","cloud","memory"]},"csrf":"…","models":[{"id":"local","name":"Local","provider":"ollama","model":"qwen3.5:9b-mlx","local":true}],"roots":[{"id":"notes","name":"Notes"}]}`; 401 unpaired. `chat` required for all paired endpoints.
 
 * POST `/api/pair/start` `{"code":"…","name":"iPhone"}` → `{"id":"…","phrase":"…","expiresAt":"…"}`.
 * POST `/api/pair/poll` `{"id":"…"}` every 2s → `{"status":"pending"}` or `{"status":"approved"}` (sets cookie; fetch session), `{"status":"denied"}` or `{"status":"expired"}`. Treat any 4xx as failed pairing. POST `/api/logout` `{}` revokes current device.
@@ -32,5 +32,5 @@ The model-facing tools are `read(root,path)`, `write(root,path,content)`, `searc
 * GET `/admin/config` returns below object; PUT `/admin/config` replaces whole object, cancels active tasks, persists and applies immediately. POST `/admin/reindex` `{}` rebuilds authorized index. Provider names `ollama|openai|anthropic|gemini`; Keychain service `app.xuan.providers`, account = exact cloud `url` including version prefix with all trailing `/` removed. Empty search URL disables search. Search (`GET ?q=…`) and Streamable HTTP MCP service URLs require HTTPS or loopback and no configured query.
 
 ```json
-{"models":[{"id":"local","name":"Local","provider":"ollama","model":"qwen3:8b","url":"http://127.0.0.1:11434"}],"roots":[{"id":"notes","name":"Notes","path":"/absolute/path","writable":false}],"commands":[{"name":"example","path":"/usr/bin/uname","args":["-a"]}],"mcp":[{"name":"example","url":"https://example.org/mcp","tools":["lookup"]}],"searchURL":""}
+{"models":[{"id":"local","name":"Local","provider":"ollama","model":"qwen3.5:9b-mlx","url":"http://127.0.0.1:11434"}],"roots":[{"id":"notes","name":"Notes","path":"/absolute/path","writable":false}],"commands":[{"name":"example","path":"/usr/bin/uname","args":["-a"]}],"mcp":[{"name":"example","url":"https://example.org/mcp","tools":["lookup"]}],"searchURL":""}
 ```

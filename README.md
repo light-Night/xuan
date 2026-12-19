@@ -7,7 +7,7 @@
 在 macOS 13+ 上安装 Xcode 命令行工具（Swift 5.9+）、Go 1.26+、Node.js 22.13+ 和 Ollama。先启动 Ollama；严格本地模式需在 [Ollama 服务端设置 `OLLAMA_NO_CLOUD=1`](docs/installation.md#1-准备本地模型)。再从仓库根目录执行：
 
 ```sh
-ollama pull qwen3:8b
+ollama pull qwen3.5:9b-mlx
 bash apps/mac/bundle.sh
 open apps/mac/.build/Xuan.app
 ```

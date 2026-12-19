@@ -12,7 +12,7 @@
 另开一个终端下载模型并检查名称：
 
 ```sh
-ollama pull qwen3:8b
+ollama pull qwen3.5:9b-mlx
 ollama list
 ```
 
