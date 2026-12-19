@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 import XuanCore
 
@@ -21,6 +22,7 @@ struct DevicesView: View {
                 HStack {
                     if let code = host.invitation, code.expiresAt > Date() {
                         Text(code.code).font(.title.monospaced()).textSelection(.enabled)
+                        CopyPairingCode(invitation: code).id(code.expiresAt)
                         Text("有效至 \(code.expiresAt, style: .time)").foregroundStyle(.secondary)
                     }
                     Spacer()
@@ -62,6 +64,45 @@ struct DevicesView: View {
             }
             Button("取消", role: .cancel) {}
         } message: { device in Text(device.name) }
+    }
+}
+
+private struct CopyPairingCode: View {
+    @EnvironmentObject private var host: Host
+    let invitation: Invitation
+    @State private var feedback: PairingCodeCopy?
+    @State private var attempt = 0
+
+    var body: some View {
+        Button(action: copy) {
+            Label("复制配对码", systemImage: "doc.on.doc")
+        }
+        .labelStyle(.iconOnly)
+        .buttonStyle(.bordered)
+        .help("复制配对码")
+        .accessibilityLabel("复制配对码")
+        .task(id: attempt) {
+            guard feedback != nil else { return }
+            try? await Task.sleep(nanoseconds: 3_000_000_000)
+            if !Task.isCancelled { feedback = nil }
+        }
+        if let feedback {
+            Text(feedback.message).font(.callout)
+        }
+    }
+
+    @MainActor
+    private func copy() {
+        let result = invitation.copyCode(ifCurrent: host.invitation) { code in
+            let pasteboard = NSPasteboard.general
+            pasteboard.clearContents()
+            return pasteboard.setString(code, forType: .string)
+        }
+        feedback = result
+        attempt += 1
+        NSAccessibility.post(element: NSApp, notification: .announcementRequested, userInfo: [
+            .announcement: result.message, .priority: NSAccessibilityPriorityLevel.medium.rawValue,
+        ])
     }
 }
 

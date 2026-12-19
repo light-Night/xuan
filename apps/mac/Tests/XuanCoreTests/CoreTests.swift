@@ -58,6 +58,33 @@ final class CoreTests: XCTestCase {
         XCTAssertThrowsError(try config.validate())
     }
 
+    func testPairingCodeCopyWritesOnlyTheCodeAndReportsFailure() {
+        let now = Date()
+        let invitation = Invitation(code: "AB23CDEFGH", expiresAt: now.addingTimeInterval(1))
+        var writes = [String]()
+        let result = invitation.copyCode(ifCurrent: invitation, now: now) {
+            writes.append($0)
+            return true
+        }
+        XCTAssertEqual(writes, [invitation.code])
+        XCTAssertEqual(result, .copied)
+        XCTAssertEqual(invitation.copyCode(ifCurrent: invitation, now: now) { _ in false }, .failed)
+    }
+
+    func testPairingCodeCopySkipsExpiredConsumedOrReplacedInvitations() {
+        let expiry = Date()
+        let old = Invitation(code: "AB23CDEFGH", expiresAt: expiry)
+        let replacement = Invitation(code: "XY45ZABCDE", expiresAt: expiry.addingTimeInterval(10))
+        let beforeExpiry = expiry.addingTimeInterval(-1)
+        func unexpectedWrite(_: String) -> Bool {
+            XCTFail("A stale copy must not touch the clipboard")
+            return false
+        }
+        XCTAssertEqual(old.copyCode(ifCurrent: old, now: expiry, write: unexpectedWrite), .unavailable)
+        XCTAssertEqual(old.copyCode(ifCurrent: nil, now: beforeExpiry, write: unexpectedWrite), .unavailable)
+        XCTAssertEqual(old.copyCode(ifCurrent: replacement, now: beforeExpiry, write: unexpectedWrite), .unavailable)
+    }
+
     func testGoTimestamps() throws {
         for date in ["2026-03-01T00:00:00Z", "2026-03-01T00:00:00.123456789Z"] {
             let data = Data("{\"code\":\"example\",\"expiresAt\":\"\(date)\"}".utf8)
