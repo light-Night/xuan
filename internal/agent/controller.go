@@ -34,6 +34,7 @@ type Controller struct {
 	dir         string
 	mu          sync.Mutex
 	policy      *policy
+	folders     folderRequests
 	indexCancel context.CancelFunc
 	indexDone   chan struct{}
 	jobs        map[string]*job
@@ -261,6 +262,7 @@ func (c *Controller) Stop(ctx context.Context, d access.Device, id string) error
 func (c *Controller) Revoke(device string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	delete(c.folders.byDevice, device)
 	for _, j := range c.jobs {
 		if j.device == device {
 			j.cancel()
@@ -340,7 +342,7 @@ func (c *Controller) Decide(ctx context.Context, d access.Device, id, approval s
 // into audit records, the log or the browser's error response.
 func SafeError(err error) string {
 	for _, safe := range []error{
-		ErrInvalid, ErrDenied, ErrState, errFolder, errLimit, errUnknown, context.DeadlineExceeded,
+		ErrInvalid, ErrDenied, ErrState, errFolder, errFolderBusy, errLimit, errUnknown, context.DeadlineExceeded,
 		providers.ErrConfig, providers.ErrRequest, providers.ErrUnavailable, providers.ErrCapabilities,
 		providers.ErrLocalOnly, providers.ErrConsent, providers.ErrKeychain, providers.ErrUpstream, providers.ErrProtocol,
 		tools.ErrDenied, tools.ErrInvalid, tools.ErrExpired, tools.ErrChanged, tools.ErrLimit, tools.ErrFailed,

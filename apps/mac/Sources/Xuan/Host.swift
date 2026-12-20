@@ -71,6 +71,7 @@ final class Host: ObservableObject {
                         status = reply
                         phase = .running
                         refresh()
+                        await watchFolders(process)
                         return
                     }
                     try? await Task.sleep(nanoseconds: 250_000_000)
@@ -171,6 +172,33 @@ final class Host: ObservableObject {
                 catch { if !Task.isCancelled { message = error.localizedDescription } }
             }
             try? await Task.sleep(nanoseconds: 2_000_000_000)
+        }
+    }
+
+    // Keep a single listener even when the settings window has never opened.
+    private func watchFolders(_ process: Process) async {
+        while child === process, phase == .running {
+            do {
+                guard let request = try await daemon.folderRequest(wait: true) else { continue }
+                while busy, child === process, phase == .running {
+                    try await Task.sleep(nanoseconds: 250_000_000)
+                }
+                guard child === process, phase == .running, request.expiresAt > Date() else { continue }
+                busy = true
+                defer { busy = false }
+                let changed = try await FolderConsent.respond(to: request, daemon: daemon)
+                guard changed, child === process, phase == .running else { continue }
+                if draft == saved {
+                    saved = try await daemon.configuration()
+                    draft = saved
+                } else {
+                    message = "网页已更新目录。请先保留未保存的编辑，再放弃更改并刷新。"
+                }
+            } catch {
+                guard child === process, phase == .running else { return }
+                message = error.localizedDescription
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
+            }
         }
     }
 

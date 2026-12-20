@@ -23,6 +23,20 @@ package struct Device: Identifiable, Decodable {
 }
 
 private struct Requests: Decodable { let pending: [Pending]? }
+package struct FolderRequest: Decodable {
+    package enum Action: String, Decodable { case add, read, write, revoke }
+    package let id, device: String
+    package let remote: Bool
+    package let action: Action
+    package let target: Root?
+    package let expiresAt: Date
+}
+private struct FolderQueue: Decodable { let pending: FolderRequest? }
+private struct FolderDecision: Encodable {
+    let id: String
+    let allow: Bool
+    let path: String?
+}
 private struct Grants: Decodable { let devices: [Device]? }
 private struct Decision: Encodable {
     let id: String
@@ -126,6 +140,17 @@ package struct Daemon {
 
     package func pending() async throws -> [Pending] {
         try await Self.decode(Requests.self, admin("GET", "pending")).pending ?? []
+    }
+
+    package func folderRequest(wait: Bool) async throws -> FolderRequest? {
+        let path = wait ? "folder-request?wait=1" : "folder-request"
+        return try await Self.decode(FolderQueue.self, admin("GET", path)).pending
+    }
+
+    package func confirmFolder(_ request: FolderRequest, allow: Bool, directory: URL? = nil) async throws {
+        let decision = FolderDecision(id: request.id, allow: allow,
+                                      path: directory.map { Root(directory: $0).path })
+        _ = try await admin("POST", "folder-request", JSONEncoder().encode(decision))
     }
 
     package func devices() async throws -> [Device] {

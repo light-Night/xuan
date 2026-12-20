@@ -146,12 +146,20 @@ func (c *Controller) Configure(ctx context.Context, cfg Config) error {
 	if err != nil {
 		return err
 	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.applyPolicyLocked(ctx, p)
+}
+
+// Persist the complete policy, including disconnected drives that must stay
+// editable on the Mac without being reactivated by an unrelated change.
+func (c *Controller) applyPolicyLocked(ctx context.Context, p *policy) error {
+	cfg := p.Config
+	cfg.Roots = p.savedRoots
 	raw, err := json.Marshal(cfg)
 	if err != nil {
 		return err
 	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
 	if c.closing {
 		return ErrState
 	}

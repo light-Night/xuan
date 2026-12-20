@@ -24,6 +24,12 @@ func (f Folder) Label() string {
 	return f.Root + "/" + f.Path
 }
 
+// A partial policy change must not implicitly grant an unrelated directory
+// that has replaced a previously authorized one at the same path.
+func (e *Engine) SameRoot(other *Engine, id string) bool {
+	return e.roots[id] != nil && other.roots[id] != nil && os.SameFile(e.roots[id], other.roots[id])
+}
+
 func (e *Engine) openRoot(id string) (*os.Root, error) {
 	if e.roots[id] == nil {
 		return nil, ErrDenied

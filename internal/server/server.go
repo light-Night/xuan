@@ -76,6 +76,20 @@ func (s Server) Admin() http.Handler {
 	mux.Handle("POST /admin/reindex", endpoint(func(r *http.Request, _ access.Device) (any, error) {
 		return nil, s.Agent.Reindex(r.Context())
 	}))
+	mux.Handle("GET /admin/folder-request", endpoint(func(r *http.Request, _ access.Device) (any, error) {
+		return object{"pending": s.Agent.PendingFolder(r.Context(), r.URL.Query().Get("wait") == "1")}, nil
+	}))
+	mux.Handle("POST /admin/folder-request", endpoint(func(r *http.Request, _ access.Device) (any, error) {
+		var in struct {
+			ID    string `json:"id"`
+			Allow *bool  `json:"allow"`
+			Path  string `json:"path"`
+		}
+		if decode(r, &in) != nil || in.Allow == nil || in.ID == "" {
+			return nil, agent.ErrInvalid
+		}
+		return nil, s.Agent.ConfirmFolder(r.Context(), in.ID, *in.Allow, in.Path)
+	}))
 	return s.Access.Admin(mux)
 }
 
@@ -104,6 +118,18 @@ func (s Server) Public(web fs.FS) http.Handler {
 		names, binding, err := s.Agent.Folders(d, in.Root, in.Path)
 		return object{"folders": names, "binding": binding}, err
 	}))
+	mux.Handle("POST /api/folder-requests", endpoint(func(r *http.Request, d access.Device) (any, error) {
+		var in agent.FolderChange
+		if err := decode(r, &in); err != nil {
+			return nil, err
+		}
+		return s.Agent.RequestFolder(d, r.TLS != nil, in)
+	}))
+	for _, pattern := range []string{"GET /api/folder-requests/{id}", "DELETE /api/folder-requests/{id}"} {
+		mux.Handle(pattern, endpoint(func(r *http.Request, d access.Device) (any, error) {
+			return s.Agent.FolderStatus(d, r.PathValue("id"), r.Method == http.MethodDelete)
+		}))
+	}
 	mux.Handle("GET /api/tasks", endpoint(s.list))
 	mux.Handle("POST /api/tasks", endpoint(func(r *http.Request, d access.Device) (any, error) {
 		spec := agent.Spec{LocalOnly: true}
