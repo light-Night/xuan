@@ -151,8 +151,9 @@ export function ModelSettings({ api, session, refresh, folders, device }: Props)
       setData(next)
       reset()
       setMessage({ default: '已设为默认模型', save: '模型已保存', remove: '模型已移除' }[input.action])
-      refresh({ ...session, models: next.models.filter(m => cloud || m.provider === 'ollama')
-        .map(({ id, model, name, provider }) => ({ id, model, name, provider, local: provider === 'ollama' })) })
+      // Keep the server's permission-filtered model list, including any folder
+      // updates approved on the Mac while the credential dialog was open.
+      refresh(await api<Session>('session'))
     } catch (e) {
       if (e instanceof HttpError && e.status === 409) setError('模型列表已更改，请关闭并重新打开设置。')
       else if (e instanceof HttpError && e.message === 'model credential unavailable in macOS Keychain') {
@@ -214,7 +215,7 @@ export function ModelSettings({ api, session, refresh, folders, device }: Props)
             <button className="danger" disabled={busy} onClick={() => change({ action: 'remove', id: remove.id })}>确认移除</button></div>
         </> : <>
           <div><h3>模型与 API</h3>
-            <p className="hint">{editable ? '默认模型用于新会话。开启「仅本地」时，只会选择本地模型。'
+            <p className="hint">{editable ? '更改对所有设备生效。新会话优先使用默认模型，「仅本地」时跳过在线模型。'
               : '远程连接仅可查看已授权模型。请在 Mac 本机浏览器中打开设置进行管理。'}</p>
           </div>
           <ErrorNote message={error} />

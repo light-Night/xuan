@@ -165,16 +165,18 @@ func (c *Controller) applyPolicyLocked(ctx context.Context, p *policy) error {
 	if c.closing {
 		return ErrState
 	}
-	// A change of policy invalidates every previously approved operation.
-	// Never permit a stale engine to execute under a new root binding.
-	for _, j := range c.jobs {
-		j.cancel()
-	}
-	c.stopIndex()
-	for _, root := range c.policy.savedRoots {
-		if p.paths[root.ID] != root.Path {
-			if err := c.Knowledge.Revoke(ctx, root.ID); err != nil {
-				return err
+	// Tool policy changes invalidate every previously approved operation.
+	// A model-only snapshot retains the exact same engine and root bindings.
+	if p.engine != c.policy.engine {
+		for _, j := range c.jobs {
+			j.cancel()
+		}
+		c.stopIndex()
+		for _, root := range c.policy.savedRoots {
+			if p.paths[root.ID] != root.Path {
+				if err := c.Knowledge.Revoke(ctx, root.ID); err != nil {
+					return err
+				}
 			}
 		}
 	}

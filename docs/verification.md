@@ -36,12 +36,15 @@ Playwright 为每个测试启动独立的 `bin/xuand` 进程，使用回环临�
 | `tests/fixtures` | 模拟模型的多段中文流、工具消息、取消信号和异常调用 |
 | `tests/daemon.spec.mjs` | 记忆增改删、中文检索与目录撤权、项目相对路径读取和命令审批、拒绝写入、审批期间文件变动、进程中断不重写文件、撤销时取消上游请求 |
 | `tests/browser.spec.mjs` | 配对拒绝和失效、新建项目与选择子目录、重启后复用及追问、普通会话、移动端空授权提示、编辑计划、引用与写入审批、执行历史、停止、断线恢复、跨浏览器同步及撤销 |
+| `tests/models.spec.mjs` | 已配对浏览器检测本机标签、模型增删改与默认路由、重启恢复、云端授权与外发拒绝、只写密钥输入和错误清理 |
 
 仅复现服务端集成问题可运行 `npm --prefix tests test -- daemon.spec.mjs`。需要保存桌面验收画面时，在运行浏览器测试时设置 `XUAN_SCREENSHOT` 为可写的 PNG 绝对路径。仅在测试通过后使用截图作为证据。浏览器移动端使用 Chromium 的 Pixel 7 模拟参数；这不是实机 Android、iOS Safari、蜂窝网络或 Mac 权限测试。
 
 项目专项测试可运行 `XUAN_BROWSER_CHANNEL=chrome npm --prefix tests test -- -g project`；可选设置 `XUAN_PROJECT_SCREENSHOT` 为项目文件夹选择器截图的 PNG 绝对路径。真机测试时，在同一授权目录的两个子文件夹分别放置同名文件，重建索引，选择其中一个创建项目，确认只有所选文件夹的内容被引用，审批目标和实际写入位置一致；重启后复用项目，再撤销目录，确认旧计划不能继续执行。
 
 `XUAN_BROWSER_CHANNEL=chrome npm --prefix tests test -- -g 'folder|picker'` 覆盖从零授权发起请求、取消或拒绝、同意后立即读取、调整写入及撤销。可用 `XUAN_FOLDERS_SCREENSHOT` 保存目录管理截图。自动化使用真实服务的私有管理接口代替 Mac 用户做出选择，不能验证 AppKit 窗口。真机需关闭设置窗口，分别在本机和已配对的远程浏览器发起，检查 Mac 显示正确的来源和设备、原生选择器只选目录、取消或超时不生效，确认后网页无需刷新即可使用。目录变更前两端均应提示会停止运行中的任务。
+
+`XUAN_BROWSER_CHANNEL=chrome npm --prefix tests test -- models.spec.mjs` 可单独复测模型设置，`XUAN_MODELS_SCREENSHOT` 指定列表截图路径。测试使用临时服务与模拟 Ollama，云端审批选拒绝，浏览器密钥写入测试拦截请求，Go 测试注入模拟写入函数；均不接触真实密钥。项目测试还会在已有会话中从「设置」进入「项目目录」，确认两类更改相互保留、追问草稿未丢失。
 
 ## 真机验收（另行执行）
 

@@ -41,13 +41,14 @@ test('web model edits keep the draft, update routing, and survive restart', asyn
   await page.getByLabel('模型名', { exact: true }).fill('gpt-4.1-mini')
   await page.getByLabel('显示名称').fill('快速问答')
   await button('保存模型').click()
-  await expect(button('编辑：快速问答')).toBeVisible()
+  await expect(button('编辑：快速问答')).toBeEnabled()
   await expect(page.getByText('模型已保存')).toBeVisible()
   if (process.env.XUAN_MODELS_SCREENSHOT) {
     await page.screenshot({ path: process.env.XUAN_MODELS_SCREENSHOT, animations: 'disabled' })
   }
   await button('移除：快速问答').click()
   await button('确认移除').click()
+  await expect(page.getByText('模型已移除')).toBeVisible()
   await expect(button('编辑：快速问答')).toHaveCount(0)
   await button('关闭').click()
   await expect(prompt).toHaveValue('帮我整理读书会提纲')
@@ -73,6 +74,29 @@ test('web model edits keep the draft, update routing, and survive restart', asyn
   await button('取消').click()
   await button('关闭').click()
   await expect(select).toHaveValue(cfg.models[0].id)
+})
+
+test('preferring an online model still requires leaving local mode and confirming the destination', async ({ page, xuan }) => {
+  const profile = { id: 'cloud', name: '在线助手', model: 'test', provider: 'anthropic', url: 'https://example.invalid/v1' }
+  xuan.admin('PUT', 'config', { ...xuan.config, models: [...xuan.config.models, profile] })
+  await connect(page, xuan, ['chat', 'cloud'])
+  const button = name => page.getByRole('button', { name, exact: true })
+  await button('设置').click()
+  await button('设为默认：在线助手').click()
+  await expect(button('设为默认：本地模型')).toBeEnabled()
+  await button('关闭').click()
+  await expect(page.getByTestId('model')).toHaveValue('local')
+  await page.getByTestId('scope').click()
+  await page.getByTestId('local-only').uncheck()
+  await button('完成').click()
+  await expect(page.getByTestId('model')).toHaveValue('cloud')
+  await page.getByTestId('prompt').fill('示例问题')
+  await page.getByTestId('create').click()
+  await page.getByTestId('run').click()
+  await expect(page.getByText(/发送至 https:\/\/example.invalid\/v1/)).toBeVisible()
+  await page.getByTestId('deny').click()
+  await expect(page.getByTestId('task-state')).toHaveAttribute('data-status', 'failed')
+  expect(xuan.model.requests).toHaveLength(0)
 })
 
 test('online editor scopes a write-only key to the final destination and clears it on errors', async ({ page, xuan }) => {

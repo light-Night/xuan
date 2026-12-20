@@ -35,6 +35,10 @@ func TestModelChangesKeepPolicyAndApprovals(t *testing.T) {
 	if err := c.changeModel(ctx, d.ID, change, key, save); err != nil {
 		t.Fatal(err)
 	}
+	var raw string
+	if err := c.store.DB.QueryRow("SELECT config FROM settings WHERE id=1").Scan(&raw); err != nil || strings.Contains(raw, key) {
+		t.Fatal("unexpected settings contents", err)
+	}
 	if err := c.changeModel(ctx, d.ID, change, key, save); !errors.Is(err, ErrState) || writes != 1 {
 		t.Fatal("stale change reached Keychain", err)
 	}
@@ -81,10 +85,6 @@ func TestModelChangesKeepPolicyAndApprovals(t *testing.T) {
 	if err := c.Run(ctx, d, plan.ID, nil); !errors.Is(err, providers.ErrUnavailable) {
 		t.Fatal("old plan retargeted", err)
 	}
-	var raw string
-	if err := c.store.DB.QueryRow("SELECT config FROM settings WHERE id=1").Scan(&raw); err != nil || strings.Contains(raw, key) {
-		t.Fatal("unexpected settings contents", err)
-	}
 	restored, err := New(c.store, c.Knowledge, c.dir)
 	if err != nil {
 		t.Fatal(err)
@@ -95,6 +95,48 @@ func TestModelChangesKeepPolicyAndApprovals(t *testing.T) {
 		got.SearchURL != cfg.SearchURL || got.Models[0].Capabilities != cfg.Models[0].Capabilities ||
 		got.Models[0].Model != "qwen:7b-mlx" || writes != 1 {
 		t.Fatal("model or unrelated settings lost")
+	}
+}
+
+func TestFolderConfirmationDuringModelChange(t *testing.T) {
+	c, d := controller(t)
+	ctx := t.Context()
+	dir := t.TempDir()
+	cfg := c.Config()
+	cfg.Roots = []Root{{ID: "notes", Name: "笔记", Path: dir, Writable: true}}
+	if err := c.Configure(ctx, cfg); err != nil {
+		t.Fatal(err)
+	}
+	pending, err := c.RequestFolder(d, false, FolderChange{Action: "read", Root: "notes"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	edit := ModelChange{Action: "save", Revision: ModelRevision(cfg.Models),
+		Fields: &ModelFields{"test", "test", providers.Anthropic, "https://test.invalid/v1"}}
+	err = c.changeModel(ctx, d.ID, edit, "fake-value", func(string, string) error {
+		return c.ConfirmFolder(ctx, pending.ID, true, "")
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	after := c.SavedConfig()
+	if after.Roots[0].Writable || after.Models[1].Kind != providers.Anthropic {
+		t.Fatal("concurrent change lost")
+	}
+	pending, err = c.RequestFolder(d, false, FolderChange{Action: "revoke", Root: "notes"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.ConfirmFolder(ctx, pending.ID, true, ""); err != nil {
+		t.Fatal(err)
+	}
+	restored, err := New(c.store, c.Knowledge, c.dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer restored.Close()
+	if got := restored.SavedConfig(); len(got.Roots) != 0 || !reflect.DeepEqual(got.Models, after.Models) {
+		t.Fatal("folder change did not preserve models")
 	}
 }
 

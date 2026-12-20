@@ -127,23 +127,12 @@ func (c *Controller) changeModel(ctx context.Context, device string, edit ModelC
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.closing {
-		return ErrState
-	}
 	if _, err := c.Check(ctx, device); err != nil {
 		return ErrDenied
 	}
+	// A folder confirmation may have completed while the Keychain was open.
+	// Always overlay just these two fields onto the latest policy.
 	p := *c.policy
 	p.Models, p.router = models, router
-	saved := p.Config
-	saved.Roots = p.savedRoots
-	raw, err := json.Marshal(saved)
-	if err != nil {
-		return err
-	}
-	if _, err := c.store.DB.ExecContext(ctx, `INSERT OR REPLACE INTO settings(id,config) VALUES(1,?)`, raw); err != nil {
-		return err
-	}
-	c.policy = &p
-	return nil
+	return c.applyPolicyLocked(ctx, &p)
 }

@@ -4,8 +4,14 @@ package providers
 
 /*
 #cgo LDFLAGS: -framework CoreFoundation -framework Security
+#include <stdbool.h>
 #include <CoreFoundation/CoreFoundation.h>
 #include <Security/Security.h>
+
+static CFDictionaryRef dictionary(const void **fields, const void **values, CFIndex count) {
+    return CFDictionaryCreate(NULL, fields, values, count,
+        &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+}
 
 // Use the same generic password in the login Keychain as the SwiftUI editor.
 // Neither the key nor its encoding passes through a command line or environment.
@@ -16,11 +22,11 @@ static OSStatus saveKey(const UInt8 *service, CFIndex ns, const UInt8 *account, 
     CFDataRef data = CFDataCreate(NULL, key, nk);
     const void *fields[] = {kSecClass, kSecAttrService, kSecAttrAccount, kSecValueData};
     const void *values[] = {kSecClassGenericPassword, s, a, data};
-    CFDictionaryRef query = CFDictionaryCreate(NULL, fields, values, 3, NULL, NULL);
-    CFDictionaryRef change = CFDictionaryCreate(NULL, fields+3, values+3, 1, NULL, NULL);
+    CFDictionaryRef query = dictionary(fields, values, 3);
+    CFDictionaryRef change = dictionary(fields+3, values+3, 1);
     OSStatus status = SecItemUpdate(query, change);
     if (status == errSecItemNotFound) {
-        CFDictionaryRef item = CFDictionaryCreate(NULL, fields, values, 4, NULL, NULL);
+        CFDictionaryRef item = dictionary(fields, values, 4);
         status = SecItemAdd(item, NULL);
         CFRelease(item);
     }

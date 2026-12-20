@@ -102,9 +102,10 @@ export function createClient(csrf?: string, onUnauthorized?: () => void) {
       if (csrf) headers.set('X-CSRF-Token', csrf)
     }
     const response = await fetch(`/api/${path}`, {
-      method, headers, cache: 'no-store', credentials: 'same-origin', mode: 'same-origin',
+      method, headers, cache: 'no-store', credentials: 'same-origin', mode: 'same-origin', redirect: 'error',
       body: method === 'GET' ? undefined : JSON.stringify(data ?? {}),
-      signal: AbortSignal.timeout(20_000),
+      // The login Keychain may require confirmation on this Mac.
+      signal: AbortSignal.timeout(path === 'settings/models' && method === 'POST' ? 90_000 : 20_000),
     })
     if (!response.ok) {
       if (response.status === 401 || (path === 'session' && response.status === 403)) onUnauthorized?.()
