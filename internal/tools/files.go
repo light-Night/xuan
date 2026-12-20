@@ -19,6 +19,10 @@ func validPath(p string) bool {
 // Pin the selected parent directory during each operation. Root enforces
 // containment even if a component is swapped for a symlink during traversal.
 func (e *Engine) parent(s Scope, c Call) (*os.Root, error) {
+	if c.Kind == Read && s.Workdir != nil && (c.Path == "." || c.Path == "" ||
+		strings.HasSuffix(c.Path, "/") && validPath(strings.TrimSuffix(c.Path, "/"))) {
+		return nil, ErrPath
+	}
 	if !validPath(c.Path) {
 		return nil, ErrInvalid
 	}
@@ -37,6 +41,9 @@ func (e *Engine) parent(s Scope, c Call) (*os.Root, error) {
 	}
 	defer root.Close()
 	dir, err := root.OpenRoot(path.Dir(c.Path))
+	if c.Kind == Read && (errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR)) {
+		return nil, ErrPath
+	}
 	if err != nil {
 		return nil, ErrDenied
 	}
@@ -83,8 +90,14 @@ func version(dir *os.Root, c Call) (snapshot, error) {
 	}
 	name := path.Base(c.Path)
 	v.info, err = dir.Lstat(name)
-	if errors.Is(err, fs.ErrNotExist) && c.Kind == Write {
-		return v, nil
+	if errors.Is(err, fs.ErrNotExist) {
+		if c.Kind == Write {
+			return v, nil
+		}
+		return v, ErrPath
+	}
+	if c.Kind == Read && err == nil && v.info.IsDir() {
+		return v, ErrPath
 	}
 	if err != nil || !v.info.Mode().IsRegular() {
 		return v, ErrDenied

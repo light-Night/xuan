@@ -12,6 +12,7 @@ import (
 
 const (
 	Read        = "read"
+	List        = "list"
 	Write       = "write"
 	Web         = "web"
 	Search      = "search"
@@ -22,6 +23,7 @@ const (
 var (
 	ErrDenied  = errors.New("tool: denied")
 	ErrInvalid = errors.New("tool: invalid input")
+	ErrPath    = errors.New("tool: path not found or wrong type")
 	ErrExpired = errors.New("tool: approval expired")
 	ErrChanged = errors.New("tool: file changed; request a new approval")
 	ErrLimit   = errors.New("tool: size limit exceeded")

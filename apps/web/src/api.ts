@@ -67,6 +67,8 @@ const errorLabels = new Map([
   ['model credential unavailable in macOS Keychain', '无法读取钥匙串中的模型凭据，请在 Mac 上检查。'],
   ['model service request failed', '模型服务请求失败，请检查 Mac 上的模型配置和服务状态。'],
   ['invalid or incomplete model stream', '模型返回的数据无效或不完整。'],
+  ['tool: incorrect project root', '模型指定了错误的项目目录。请使用相对项目文件夹的路径。'],
+  ['tool: path not found or wrong type', '找不到指定路径，或文件与目录类型不符。请核对相对路径和文件名。'],
   ['tool: denied', '工具操作未获授权。'],
   ['tool: invalid input', '工具参数无效。'],
   ['tool: approval expired', '操作审批已过期。'],
@@ -78,7 +80,20 @@ const errorLabels = new Map([
   ['context deadline exceeded', '请求超时，请检查执行记录。'],
 ])
 
+const protocolReasons = new Map([
+  ['invalid_frame', '模型响应格式错误。'],
+  ['missing_done', '模型响应缺少结束标记。'],
+  ['stream_limit', '模型响应超过大小限制。'],
+  ['tool_index', '模型返回的工具调用序号无效。'],
+  ['tool_id', '模型返回的工具调用标识重复或不一致。'],
+  ['tool_arguments', '模型返回的工具参数不是完整的 JSON 对象。'],
+  ['tool_not_declared', '模型请求了本次未提供的工具，请检查任务范围和模型的工具支持。'],
+  ['tool_limit', '模型一次请求的工具数量过多。'],
+])
+
 export function describeError(message: string) {
+  const code = /^invalid or incomplete model stream \[([a-z_]+)\]$/.exec(message)?.[1]
+  if (code && protocolReasons.has(code)) return `${protocolReasons.get(code)}（${code}）`
   return errorLabels.get(message) ?? message
 }
 

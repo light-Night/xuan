@@ -11,7 +11,7 @@ import { Composer } from './Composer'
 import type { PageProps } from './Workspace'
 
 const eventLabels: Record<string, string> = {
-  ...statuses, retrieval: '知识检索', tool: '工具调用', result: '工具结果',
+  ...statuses, retrieval: '知识检索', tool: '工具调用', result: '工具结果', tool_error: '工具返回错误',
   approved: '已批准', denied: '已拒绝',
 }
 

@@ -215,6 +215,45 @@ func TestDeadlineAndCallback(t *testing.T) {
 	}
 }
 
+func TestOllamaProtocolReasonsAndEncodedArguments(t *testing.T) {
+	const call = `{"id":"private-id","function":{"name":"read","arguments":"{\"path\":\"secret.md\"}"}}`
+	const prefix = `{"message":{"tool_calls":[`
+	const end = `]},"done":true}`
+	for _, tc := range []struct {
+		body string
+		want protocolFault
+	}{
+		{`{"done":"secret"}`, badFrame},
+		{prefix + call + `]}}`, missingDone},
+		{prefix + call + `,` + call + end, badToolID},
+		{prefix + call + `,{"function":{"name":"secret","arguments":{}}}` + end, undeclaredTool},
+		{prefix + `{"function":{"name":"read","arguments":"{\"path\":\"secret\""}}` + end, badToolArgs},
+		{prefix + `{"function":{"name":"read","arguments":"[]"}}` + end, badToolArgs},
+		{prefix + `{"function":{"name":"read","arguments":null}}` + end, badToolArgs},
+		{prefix + strings.Repeat(call+",", 128) + call + end, toolLimit},
+		{strings.Repeat("x", maxEvent+1), outputLimit},
+	} {
+		out := &output{tools: []Tool{{Name: "read"}}, emit: func(Delta) error {
+			t.Fatal("emitted a call before validating the entire stream")
+			return nil
+		}}
+		err := readEvents(t.Context(), strings.NewReader(tc.body), Ollama, out)
+		if !errors.Is(err, ErrProtocol) || !errors.Is(err, tc.want) ||
+			SafeProtocolError(fmt.Errorf("secret: %w", err)) != tc.want.Error() {
+			t.Fatalf("got %v, want %v", err, tc.want)
+		}
+	}
+	var calls []ToolCall
+	out := &output{tools: []Tool{{Name: "read"}}, emit: func(d Delta) error {
+		calls = append(calls, *d.ToolCall)
+		return nil
+	}}
+	err := readEvents(t.Context(), strings.NewReader(prefix+call+end), Ollama, out)
+	if err != nil || len(calls) != 1 || string(calls[0].Arguments) != `{"path":"secret.md"}` {
+		t.Fatal("did not normalize encoded arguments", err)
+	}
+}
+
 func TestInvalidStreamsNeverEmitTools(t *testing.T) {
 	for _, tc := range []struct {
 		kind Kind

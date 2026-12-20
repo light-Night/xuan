@@ -1,6 +1,6 @@
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, beforeAll, expect, it, vi } from 'vitest'
-import { createClient, type Session, type Task } from './api'
+import { createClient, describeError, type Session, type Task } from './api'
 import { Composer } from './Composer'
 import { Conversation } from './Conversation'
 import { Knowledge, Memories } from './Library'
@@ -29,6 +29,14 @@ beforeAll(() => {
 })
 
 afterEach(() => { cleanup(); vi.unstubAllGlobals() })
+
+it('explains protocol failures with the safe reason and keeps legacy errors readable', () => {
+  const prefix = 'invalid or incomplete model stream'
+  expect(describeError(prefix)).toBe('模型返回的数据无效或不完整。')
+  expect(describeError(`${prefix} [tool_not_declared]`)).toMatch(/未提供的工具.*tool_not_declared/)
+  expect(describeError(`${prefix} [missing_done]`)).toMatch(/结束标记.*missing_done/)
+  expect(describeError('tool: path not found or wrong type')).toContain('相对路径')
+})
 
 it('sends JSON and the CSRF token only on mutations, and clears access on 401', async () => {
   const invalidated = vi.fn()

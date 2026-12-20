@@ -90,6 +90,48 @@ test('project tools read relative to the selected folder and commands still requ
   expect(await api('GET', 'projects')).toEqual({ projects: [] })
 })
 
+test('a project with no citations can correct a guessed path, discover a template and request a scoped write', async ({ request, xuan }) => {
+  const { api } = await pair(request, xuan, ['chat', 'read', 'write', 'memory'])
+  const folder = { root: 'notes', path: '我的知识库' }
+  const dir = join(xuan.notes, folder.path)
+  await mkdir(join(dir, '模板'), { recursive: true })
+  await writeFile(join(dir, '模板', '参考.md'), 'private template')
+  const { binding } = await api('POST', 'folders', folder)
+  const project = await api('POST', 'projects', { name: '整理', ...folder, binding })
+  xuan.model.enqueue({ tool: { name: 'read', arguments: { path: '不存在.md' } } })
+  xuan.model.enqueue({ tool: { name: 'list', arguments: { path: '.' } } })
+  xuan.model.enqueue({ tool: { name: 'list', arguments: { path: '模板' } } })
+  xuan.model.enqueue({ tool: { name: 'read', arguments: JSON.stringify({ path: '模板/参考.md' }) } })
+  xuan.model.enqueue({ tool: { name: 'write', arguments: { path: '整理.md', content: 'new note' } } })
+  xuan.model.enqueue({ chunks: ['done'] })
+  const task = await api('POST', 'tasks', {
+    prompt: 'use the template', projectId: project.id, roots: ['notes'],
+    permissions: ['read', 'write'], useMemory: true, localOnly: true,
+  })
+  const path = `tasks/${task.id}`
+  await api('POST', `${path}/run`, {})
+  await expect.poll(async () => (await api('GET', path)).status).toBe('waiting')
+  const { requests } = xuan.model
+  expect(requests[0].body.tools.map(t => [t.function.name, t.function.parameters.required])).toEqual([
+    ['list', ['path']], ['read', ['path']], ['write', ['path', 'content']],
+  ])
+  expect(requests[1].body.messages.at(-1).content).toContain('Error:')
+  expect(JSON.parse(requests[2].body.messages.at(-1).content).entries).toEqual(['模板/'])
+  expect(JSON.parse(requests[3].body.messages.at(-1).content).entries).toEqual(['参考.md'])
+  expect(requests[4].body.messages.at(-1).content).toBe('private template')
+  const { approval, citations } = await api('GET', path)
+  expect(citations).toHaveLength(0)
+  expect(approval.summary).toBe('write notes/我的知识库/整理.md')
+  await expect(readFile(join(dir, '整理.md'))).rejects.toMatchObject({ code: 'ENOENT' })
+  await api('POST', `${path}/approve`, { id: approval.id, allow: true })
+  await expect.poll(async () => (await api('GET', path)).status).toBe('completed')
+  expect(await readFile(join(dir, '整理.md'), 'utf8')).toBe('new note')
+  await expect(readFile(join(xuan.notes, '整理.md'))).rejects.toMatchObject({ code: 'ENOENT' })
+  const { events } = await api('GET', `${path}/audit`)
+  expect(events.filter(e => e.type === 'tool_error')).toHaveLength(1)
+  expect(JSON.stringify(events)).not.toMatch(/private template|参考.md|不存在.md|new note/)
+})
+
 async function proposeWrite(api, xuan) {
   xuan.model.enqueue({
     tool: { name: 'write', arguments: { root: 'notes', path: 'summary.md', content: summary } },

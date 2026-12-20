@@ -20,11 +20,12 @@ import (
 )
 
 var (
-	ErrInvalid = errors.New("参数无效，请检查模型、目录和任务范围")
-	ErrDenied  = errors.New("没有权限执行此操作")
-	ErrState   = errors.New("任务状态已改变或审批已失效，请刷新")
-	errLimit   = errors.New("达到任务执行上限")
-	errUnknown = errors.New("操作结果未知，请检查后再重试")
+	ErrInvalid     = errors.New("参数无效，请检查模型、目录和任务范围")
+	ErrDenied      = errors.New("没有权限执行此操作")
+	ErrState       = errors.New("任务状态已改变或审批已失效，请刷新")
+	errLimit       = errors.New("达到任务执行上限")
+	errUnknown     = errors.New("操作结果未知，请检查后再重试")
+	errProjectRoot = errors.New("tool: incorrect project root")
 )
 
 type Controller struct {
@@ -342,11 +343,14 @@ func (c *Controller) Decide(ctx context.Context, d access.Device, id, approval s
 // Never reflect raw transport errors, paths, model output or tool arguments
 // into audit records, the log or the browser's error response.
 func SafeError(err error) string {
+	if errors.Is(err, providers.ErrProtocol) {
+		return providers.SafeProtocolError(err)
+	}
 	for _, safe := range []error{
 		ErrInvalid, ErrDenied, ErrState, errFolder, errFolderBusy, errLimit, errUnknown, context.DeadlineExceeded,
 		providers.ErrConfig, providers.ErrRequest, providers.ErrUnavailable, providers.ErrCapabilities,
-		providers.ErrLocalOnly, providers.ErrConsent, providers.ErrKeychain, providers.ErrUpstream, providers.ErrProtocol,
-		tools.ErrDenied, tools.ErrInvalid, tools.ErrExpired, tools.ErrChanged, tools.ErrLimit, tools.ErrFailed,
+		providers.ErrLocalOnly, providers.ErrConsent, providers.ErrKeychain, providers.ErrUpstream,
+		errProjectRoot, tools.ErrPath, tools.ErrDenied, tools.ErrInvalid, tools.ErrExpired, tools.ErrChanged, tools.ErrLimit, tools.ErrFailed,
 		knowledge.ErrInvalid, knowledge.ErrNotFound,
 	} {
 		if errors.Is(err, safe) {

@@ -26,8 +26,11 @@ func (o *output) begin(index int, call ToolCall) error {
 	if o.calls == nil {
 		o.calls = make(map[int]*ToolCall)
 	}
-	if index < 0 || o.calls[index] != nil || len(o.calls) >= 128 {
-		return ErrProtocol
+	if index < 0 || o.calls[index] != nil {
+		return badToolIndex
+	}
+	if len(o.calls) >= 128 {
+		return toolLimit
 	}
 	if call.ID == "" {
 		call.ID = fmt.Sprintf("call_%d_%d", o.turn, index)
@@ -61,9 +64,14 @@ func (o *output) finish(ctx context.Context) error {
 	ids := make(map[string]bool)
 	for _, i := range indices {
 		c := o.calls[i]
-		if ids[c.ID] || !isObject(c.Arguments) ||
-			!slices.ContainsFunc(o.tools, func(t Tool) bool { return t.Name == c.Name }) {
-			return ErrProtocol
+		if ids[c.ID] {
+			return badToolID
+		}
+		if !isObject(c.Arguments) {
+			return badToolArgs
+		}
+		if !slices.ContainsFunc(o.tools, func(t Tool) bool { return t.Name == c.Name }) {
+			return undeclaredTool
 		}
 		ids[c.ID] = true
 		if raw, _ := json.Marshal(c); o.key != "" && bytes.Contains(raw, []byte(o.key)) {
@@ -120,13 +128,22 @@ func (o *output) ollama(data []byte) (bool, error) {
 		}
 	}
 	if json.Unmarshal(data, &frame) != nil {
-		return false, ErrProtocol
+		return false, badFrame
 	}
 	if frame.Error != "" || frame.DoneReason == "length" {
 		return false, ErrUpstream
 	}
 	for _, part := range frame.Message.Calls {
 		call := ToolCall{ID: part.ID, Name: part.Function.Name, Arguments: part.Function.Arguments}
+		// Accept a single JSON-encoded object as well as native Ollama
+		// objects. Never join guesses across calls or execute fragments.
+		if len(call.Arguments) > 0 && call.Arguments[0] == '"' {
+			var raw string
+			if json.Unmarshal(call.Arguments, &raw) != nil || !isObject([]byte(raw)) {
+				return false, badToolArgs
+			}
+			call.Arguments = json.RawMessage(raw)
+		}
 		if err := o.begin(len(o.calls), call); err != nil {
 			return false, err
 		}
@@ -154,7 +171,7 @@ func (o *output) openAI(data []byte) (bool, error) {
 		}
 	}
 	if json.Unmarshal(data, &frame) != nil {
-		return false, ErrProtocol
+		return false, badFrame
 	}
 	if frame.Error != nil && string(frame.Error) != "null" {
 		return false, ErrUpstream
@@ -176,7 +193,7 @@ func (o *output) openAI(data []byte) (bool, error) {
 			}
 			call := o.calls[part.Index]
 			if part.ID != "" && call.ID != part.ID {
-				return false, ErrProtocol
+				return false, badToolID
 			}
 			call.Name += part.Function.Name
 			call.Arguments = append(call.Arguments, part.Function.Arguments...)
@@ -203,7 +220,7 @@ func (o *output) anthropic(data []byte) (bool, error) {
 		}
 	}
 	if json.Unmarshal(data, &frame) != nil {
-		return false, ErrProtocol
+		return false, badFrame
 	}
 	switch frame.Type {
 	case "error":
@@ -224,7 +241,7 @@ func (o *output) anthropic(data []byte) (bool, error) {
 		case "input_json_delta":
 			call := o.calls[frame.Index]
 			if call == nil {
-				return false, ErrProtocol
+				return false, badToolIndex
 			}
 			if string(call.Arguments) == "{}" {
 				call.Arguments = nil
@@ -263,7 +280,7 @@ func (o *output) gemini(data []byte) (bool, error) {
 		}
 	}
 	if json.Unmarshal(data, &frame) != nil {
-		return false, ErrProtocol
+		return false, badFrame
 	}
 	if frame.Error != nil || frame.PromptFeedback.BlockReason != "" {
 		return false, ErrUpstream

@@ -101,7 +101,7 @@ func contains(list []string, s string) bool {
 
 func (p Permissions) allows(c Call) bool {
 	switch c.Kind {
-	case Read:
+	case Read, List:
 		return p.Read && contains(p.Roots, c.Root)
 	case Write:
 		return p.Write && contains(p.Roots, c.Root)
@@ -201,12 +201,17 @@ func (e *Engine) Execute(ctx context.Context, s Scope, c Call, onApproval func(A
 		}
 	}
 	if !e.cfg.Allow.allows(c) || !s.Device.allows(c) || !s.Task.allows(c) ||
-		(s.LocalOnly && c.Kind != Read && c.Kind != Write) {
+		(s.LocalOnly && c.Kind != Read && c.Kind != List && c.Kind != Write) {
 		return Result{}, ErrDenied
 	}
 	a := Approval{Call: c.clone(), Kind: c.Kind, DeviceID: s.DeviceID, TaskID: s.TaskID}
 	var before snapshot
 	switch c.Kind {
+	case List:
+		// Listing is a project-only read. Never bypass a manual read policy.
+		if s.Workdir == nil || c.Root != s.Workdir.Root || !e.cfg.PreapproveReads {
+			return Result{}, ErrDenied
+		}
 	case Read, Write:
 		if e.roots[c.Root] == nil || s.Task.Roots == nil || c.Kind == Write && !e.cfg.Writable[c.Root] {
 			return Result{}, ErrDenied
@@ -267,7 +272,7 @@ func (e *Engine) Execute(ctx context.Context, s Scope, c Call, onApproval func(A
 		a.Target, a.Detail = server.URL+" "+c.Name, string(c.Arguments)
 	}
 	a.Summary = c.Kind + " " + a.Target
-	if c.Kind != Read || !e.cfg.PreapproveReads {
+	if (c.Kind != Read && c.Kind != List) || !e.cfg.PreapproveReads {
 		if err := s.check(ctx); err != nil {
 			return Result{}, err
 		}
@@ -281,6 +286,8 @@ func (e *Engine) Execute(ctx context.Context, s Scope, c Call, onApproval func(A
 		return Result{}, err
 	}
 	switch c.Kind {
+	case List:
+		return e.listProject(run, s, c.Path)
 	case Read, Write:
 		return e.file(run, s, c, before)
 	case Web, Search:

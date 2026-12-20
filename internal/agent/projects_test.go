@@ -2,12 +2,18 @@ package agent
 
 import (
 	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"xuan/internal/access"
+	"xuan/internal/providers"
+	"xuan/internal/tools"
 )
 
 func TestProjectScopeHistoryRetrievalAndRebinding(t *testing.T) {
@@ -84,7 +90,7 @@ func TestProjectScopeHistoryRetrievalAndRebinding(t *testing.T) {
 		t.Fatal(task.Citations, err)
 	}
 	data, _ := json.Marshal(req.Messages)
-	if !strings.Contains(string(data), "notes/a.md") || strings.Contains(string(data), "outside") {
+	if !strings.Contains(string(data), "[a.md ¶1]") || strings.Contains(string(data), "notes/a.md") || strings.Contains(string(data), "outside") {
 		t.Fatal(string(data))
 	}
 	task.Status = "completed"
@@ -116,5 +122,65 @@ func TestProjectScopeHistoryRetrievalAndRebinding(t *testing.T) {
 	}
 	if projects, err := c.Projects(ctx, d); err != nil || len(projects) != 0 {
 		t.Fatal("rebound root still listed", projects, err)
+	}
+}
+
+func TestProjectToolFailuresStayBoundedAndPrivate(t *testing.T) {
+	const read = `{"function":{"name":"read","arguments":{"path":"sensitive.md"}}}`
+	const write = `{"function":{"name":"write","arguments":{"path":"new.md","content":"sensitive"}}}`
+	for _, tc := range []struct {
+		name, calls, want string
+		rounds            int32
+	}{
+		{"missing", read, tools.ErrPath.Error(), 3},
+		{"wrong root", `{"function":{"name":"read","arguments":{"root":"sensitive","path":"exists.md"}}}`, errProjectRoot.Error(), 3},
+		{"wrong write root", `{"function":{"name":"write","arguments":{"root":"sensitive","path":"new.md","content":"x"}}}`, errProjectRoot.Error(), 1},
+		{"mixed batch", read + "," + write, tools.ErrPath.Error(), 1},
+		{"outside", `{"function":{"name":"read","arguments":{"path":"../sensitive.md"}}}`, tools.ErrInvalid.Error(), 1},
+		{"undeclared", `{"function":{"name":"sensitive","arguments":{}}}`, "invalid or incomplete model stream [tool_not_declared]", 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var rounds atomic.Int32
+			mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				io.Copy(io.Discard, r.Body)
+				rounds.Add(1)
+				io.WriteString(w, `{"done":true,"message":{"tool_calls":[`+tc.calls+`]}}`)
+			}))
+			defer mock.Close()
+			c, d := controller(t)
+			ctx := t.Context()
+			cfg := c.Config()
+			dir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(dir, "exists.md"), []byte("secret"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			cfg.Roots = []Root{{ID: "notes", Path: dir, Writable: true}, {ID: "sensitive", Path: t.TempDir()}}
+			cfg.Models = []providers.Endpoint{{ID: "local", Kind: providers.Ollama, Model: "mock", BaseURL: mock.URL}}
+			if err := c.Configure(ctx, cfg); err != nil {
+				t.Fatal(err)
+			}
+			_, binding, err := c.Folders(d, "notes", "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			project, err := c.CreateProject(ctx, d, ProjectSpec{Name: "test", Root: "notes", Binding: binding})
+			if err != nil {
+				t.Fatal(err)
+			}
+			task, err := c.Plan(ctx, d, Spec{Prompt: "test", ProjectID: project.ID, Roots: []string{"notes"}, LocalOnly: true, Permissions: []string{"read", "write"}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := c.Run(ctx, d, task.ID, nil); err != nil {
+				t.Fatal(err)
+			}
+			failed := waitStatus(t, c, d, task.ID, "failed")
+			audit, err := c.store.Audit(ctx, task.ID)
+			raw, _ := json.Marshal(audit)
+			if err != nil || failed.Error != tc.want || rounds.Load() != tc.rounds ||
+				strings.Contains(string(raw), "sensitive") || !strings.Contains(string(raw), tc.want) {
+				t.Fatalf("error %q, rounds %d, audit %s, err %v", failed.Error, rounds.Load(), raw, err)
+			}
+		})
 	}
 }

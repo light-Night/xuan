@@ -94,7 +94,8 @@ const (
 )
 
 func readEvents(ctx context.Context, body io.Reader, kind Kind, out *output) error {
-	scanner := bufio.NewScanner(io.LimitReader(body, maxStream))
+	limited := &io.LimitedReader{R: body, N: maxStream}
+	scanner := bufio.NewScanner(limited)
 	scanner.Buffer(make([]byte, 4096), maxEvent)
 	var data bytes.Buffer
 	for scanner.Scan() {
@@ -106,7 +107,7 @@ func readEvents(ctx context.Context, body io.Reader, kind Kind, out *output) err
 			// SSE allows comments, named events and multiline data.
 			if value, ok := bytes.CutPrefix(line, []byte("data:")); ok {
 				if data.Len()+len(value) >= maxEvent {
-					return ErrProtocol
+					return outputLimit
 				}
 				data.Write(bytes.TrimPrefix(value, []byte(" ")))
 				data.WriteByte('\n')
@@ -130,8 +131,14 @@ func readEvents(ctx context.Context, body io.Reader, kind Kind, out *output) err
 		}
 	}
 	if err := scanner.Err(); err != nil {
+		if errors.Is(err, bufio.ErrTooLong) {
+			return outputLimit
+		}
 		return safeTransportError(ctx, err)
 	}
+	if limited.N == 0 {
+		return outputLimit
+	}
 	// A clean EOF without the protocol's completion marker is not success.
-	return ErrProtocol
+	return missingDone
 }

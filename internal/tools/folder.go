@@ -1,8 +1,12 @@
 package tools
 
 import (
+	"context"
 	"crypto/sha256"
+	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path"
@@ -50,6 +54,92 @@ func folderPath(p string) bool {
 	return len(p) <= 4096 && validPath(p) && strings.IndexFunc(p, unicode.IsControl) < 0
 }
 
+// Reject links and check the opened directory against its original entry.
+func openChild(dir *os.Root, name string) (*os.Root, os.FileInfo, error) {
+	entry, err := dir.Lstat(name)
+	if errors.Is(err, fs.ErrNotExist) || err == nil && entry.Mode().IsRegular() {
+		return nil, nil, ErrPath
+	}
+	if err != nil || !entry.IsDir() {
+		return nil, nil, ErrDenied
+	}
+	child, err := dir.OpenRoot(name)
+	if err != nil {
+		return nil, nil, ErrDenied
+	}
+	info, err := child.Stat(".")
+	if err != nil || !os.SameFile(entry, info) {
+		child.Close()
+		return nil, nil, ErrDenied
+	}
+	return child, info, nil
+}
+
+// Do not use Folders here: it starts at the grant, not the pinned project.
+// Return only a bounded, single level of names, never file contents.
+func (e *Engine) listProject(ctx context.Context, s Scope, rel string) (Result, error) {
+	if rel != "" && rel != "." {
+		rel = strings.TrimSuffix(rel, "/")
+		if !folderPath(rel) {
+			return Result{}, ErrInvalid
+		}
+	}
+	dir, err := e.OpenFolder(*s.Workdir)
+	if err != nil {
+		return Result{}, err
+	}
+	if rel != "" && rel != "." {
+		for part := range strings.SplitSeq(rel, "/") {
+			if strings.HasPrefix(part, ".") {
+				dir.Close()
+				return Result{}, ErrDenied
+			}
+			next, _, err := openChild(dir, part)
+			dir.Close()
+			if err != nil {
+				return Result{}, err
+			}
+			dir = next
+		}
+	}
+	defer dir.Close()
+	file, err := dir.Open(".")
+	if err != nil {
+		return Result{}, ErrDenied
+	}
+	defer file.Close()
+	entries, err := file.ReadDir(129)
+	if err != nil && err != io.EOF {
+		return Result{}, ErrDenied
+	}
+	names := []string{}
+	truncated := len(entries) > 128
+	size := 0
+	for _, entry := range entries[:min(128, len(entries))] {
+		name := entry.Name()
+		if strings.HasPrefix(name, ".") || !folderPath(name) || !(entry.IsDir() || entry.Type().IsRegular()) {
+			continue
+		}
+		if entry.IsDir() {
+			name += "/"
+		}
+		size += len(name)
+		if size > 2048 {
+			truncated = true
+			break
+		}
+		names = append(names, name)
+	}
+	data, err := json.Marshal(map[string]any{"entries": names, "truncated": truncated})
+	if err != nil || int64(len(data)) > e.cfg.MaxBytes {
+		return Result{}, ErrLimit
+	}
+	if err := s.check(ctx); err != nil {
+		return Result{}, err
+	}
+	return Result{Text: string(data), Untrusted: true}, nil
+}
+
 // Walk one level at a time. Reject links even to siblings inside the grant,
 // and compare the opened directory with the entry seen before opening it.
 func (e *Engine) openFolder(id, rel string) (*os.Root, string, error) {
@@ -69,22 +159,12 @@ func (e *Engine) openFolder(id, rel string) (*os.Root, string, error) {
 	record(e.roots[id])
 	if rel != "" {
 		for name := range strings.SplitSeq(rel, "/") {
-			entry, err := dir.Lstat(name)
-			if err != nil || !entry.IsDir() {
-				dir.Close()
-				return nil, "", ErrDenied
-			}
-			next, err := dir.OpenRoot(name)
+			next, info, err := openChild(dir, name)
 			dir.Close()
 			if err != nil {
 				return nil, "", ErrDenied
 			}
 			dir = next
-			info, err := dir.Stat(".")
-			if err != nil || !os.SameFile(info, entry) {
-				dir.Close()
-				return nil, "", ErrDenied
-			}
 			record(info)
 		}
 	}

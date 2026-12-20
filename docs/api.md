@@ -23,7 +23,11 @@ Same-origin cookies, `Content-Type: application/json` and `Origin` on POST/PUT/D
 
 Task `approval` null when absent or viewed by a different device. Status `planned|running|waiting|completed|failed|stopped|interrupted`. Local only disables network, cloud, MCP and command. Each cloud request needs separate approval, including requests containing just the prompt and plan, and each follow-up containing tool results. Sharing and continuing a task require at least its task permissions and `memory` if used. `read` plus selected roots enables automatic retrieval. `memory` is required for memory CRUD; `read` for keyword search (omit `root` to search all authorized folders).
 
-The model-facing tools are `read(root,path)`, `write(root,path,content)`, `search(query)`, `web(url)`, `command(name,args)` and `mcp(server,name,arguments)`. File paths are relative to a root ID. Only the selected, authorized tools are advertised. Approvals last two minutes and are not restored after restart. An interrupted task is never resumed automatically; verify external effects before retrying.
+Ordinary chats use `read(root,path)` and `write(root,path,content)` with paths relative to an authorized root. Project chats instead use `list(path)`, `read(path)` and `write(path,content)` relative to the pinned folder. The server binds the project root; an explicit legacy root must match its exact ID. `list(".")` returns one level of non-hidden names (`/` marks directories), excluding symlinks. The result has `entries` and `truncated` (up to 128 entries scanned and 2048 bytes of names). It requires project read permission. A missing file, wrong entry type or mismatched root can yield a `tool_error` audit event and a correction prompt at most twice in read-only exchanges. Denied operations and failed writes are never retried.
+
+Other tools are `search(query)`, `web(url)`, `command(name,args)` and `mcp(server,name,arguments)`. Only the selected, authorized tools are advertised. Approvals last two minutes and are not restored after restart. An interrupted task is never resumed automatically; verify external effects before retrying.
+
+Stream failures may include a fixed reason in `Task.error` and the audit summary, e.g. `invalid or incomplete model stream [missing_done]`. Other codes are `invalid_frame`, `stream_limit`, `tool_index`, `tool_id`, `tool_arguments`, `tool_not_declared` and `tool_limit`. Reasons never include returned tool names, arguments or raw response bodies.
 
 ### Model settings
 

@@ -30,6 +30,32 @@ var (
 	ErrProtocol     = errors.New("invalid or incomplete model stream")
 )
 
+// Only constant diagnostics may reach durable task and audit records.
+type protocolFault string
+
+const (
+	badFrame       protocolFault = "invalid_frame"
+	missingDone    protocolFault = "missing_done"
+	outputLimit    protocolFault = "stream_limit"
+	badToolIndex   protocolFault = "tool_index"
+	badToolID      protocolFault = "tool_id"
+	badToolArgs    protocolFault = "tool_arguments"
+	undeclaredTool protocolFault = "tool_not_declared"
+	toolLimit      protocolFault = "tool_limit"
+)
+
+func (e protocolFault) Unwrap() error { return ErrProtocol }
+func (e protocolFault) Error() string { return ErrProtocol.Error() + " [" + string(e) + "]" }
+
+// SafeProtocolError strips any wrapper, which may contain model output.
+func SafeProtocolError(err error) string {
+	var fault protocolFault
+	if errors.As(err, &fault) {
+		return fault.Error()
+	}
+	return ErrProtocol.Error()
+}
+
 type Capabilities struct {
 	Streaming     bool `json:"streaming"`
 	Tools         bool `json:"tools"`
