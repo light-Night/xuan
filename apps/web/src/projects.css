@@ -58,7 +58,7 @@
 .folder-list { overflow-y: auto; max-height: 34dvh; scrollbar-width: thin; }
 .picker .folder-list { border: 0; border-radius: 0; min-height: 104px; max-height: 23dvh; }
 .folder-list > p { padding: 18px; }
-.folder-list button {
+.folder-list > button {
   width: 100%;
   padding: 12px 16px;
   gap: 11px;
@@ -66,9 +66,9 @@
   border-radius: 0;
   justify-content: flex-start;
 }
-.folder-list button + button { border-top: 1px solid var(--fog); }
+.folder-list > button + button, .folder-grant + .folder-grant { border-top: 1px solid var(--fog); }
 .folder-list button:focus-visible { outline-offset: -3px; }
-.folder-list button:hover { background: #f1f9f5; }
+.folder-list > button:hover { background: #f1f9f5; }
 .folder-list button span { white-space: normal; margin-right: auto; }
 .folder-list button svg:first-child { color: var(--accent); fill: var(--tint); width: 20px; height: 20px; }
 .folder-list button svg:last-child { width: 15px; color: var(--muted); }
@@ -76,6 +76,18 @@
 .project-empty svg { width: 32px; height: 32px; color: var(--accent); }
 .project-empty strong { display: block; font-size: 16px; color: var(--ink); margin: 8px 0; }
 .project-empty p { margin-top: 8px; }
+.folder-access .project-empty { background: var(--fog); padding: 22px 15px; border-radius: 14px; }
+.folder-access .hint { font-size: 13px; }
+.folder-grant { padding: 12px; gap: 10px; }
+.folder-grant svg { width: 20px; color: var(--accent); fill: var(--tint); }
+.folder-grant div { margin-right: auto; min-width: 0; }
+.folder-grant button { color: var(--accent); flex-shrink: 0; font-size: 13px; }
+.folder-grant button:last-child { color: var(--red); }
+.folder-grant button:hover { text-decoration: underline; }
+.folder-wait { background: var(--tint); border-radius: 14px; padding: 14px 16px 8px; }
+.folder-wait .pending { margin-bottom: 6px; font-weight: 600; }
+.folder-wait .text-btn { color: var(--accent); margin-left: auto; }
+.project-form .text-btn { color: var(--accent); }
 @media (max-width: 550px) {
   .project-bar { font-size: 13px; gap: 4px; }
   .project-bar button { padding-inline: 6px; font-size: 13px; }

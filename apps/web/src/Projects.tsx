@@ -1,25 +1,16 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react'
 import {
   Check, ChevronRight, Folder, FolderOpen, FolderPlus, Folders, HardDrive,
-  LoaderCircle, MessageSquare, Monitor, ShieldCheck, X,
+  LoaderCircle, MessageSquare, Settings2, ShieldCheck, X,
 } from 'lucide-react'
-import { errorText, projectPath, type Project } from './api'
+import { errorText, projectPath, type Project, type Session } from './api'
+import { FolderAccess, ReadRequired } from './FolderManager'
 import { ErrorNote, Modal } from './Shared'
 import type { PageProps } from './Workspace'
 import './projects.css'
 
 type Props = PageProps & { project?: Project; choose: (project?: Project) => void }
 type Listing = { folders: string[]; binding: string }
-
-function Authorization({ read }: { read: boolean }) {
-  return <div className="project-empty">
-    <Monitor />
-    <strong>{read ? '还没有可用的 Mac 文件夹' : '此浏览器还没有读取权限'}</strong>
-    <p>在 Mac 的 Xuan 设置中打开「目录与工具」，点击「选择目录…」，选好文件夹后点击「应用更改」。</p>
-    {!read && <p>请在 Mac 上重新配对此浏览器，确认配对时勾选「读取与检索」。</p>}
-    <p>授权后刷新网页。也可以直接使用普通会话。</p>
-  </div>
-}
 
 function SavedProjects({ api, session, project, choose }: Props) {
   const [items, setItems] = useState<Project[]>()
@@ -35,7 +26,7 @@ function SavedProjects({ api, session, project, choose }: Props) {
     <p className="hint">选择项目后，会话可读取该文件夹及其子目录。写入需另行授权。</p>
     <ErrorNote message={error} />
     {!items && !error && <p className="pending"><LoaderCircle className="spin" />正在加载项目…</p>}
-    {items?.length === 0 && <p className="hint">暂无可用项目。可以新建项目，或在 Mac 上检查原文件夹的授权。</p>}
+    {items?.length === 0 && <p className="hint">暂无可用项目。新建项目时可以添加 Mac 文件夹。</p>}
     {!!items?.length && <div className="folder-list">
       {items.map(p => <button key={p.id} onClick={() => choose(p)}>
         <FolderOpen />
@@ -53,6 +44,7 @@ function NewProject({ api, session, choose }: Props) {
   const [parts, setParts] = useState<string[]>([])
   const [listing, setListing] = useState<Listing>()
   const [saving, setSaving] = useState(false)
+  const [manage, setManage] = useState(false)
   const [error, setError] = useState('')
   const path = parts.join('/')
   const selected = session.roots.find(r => r.id === root)
@@ -62,6 +54,11 @@ function NewProject({ api, session, choose }: Props) {
     setError('')
     setRoot(id)
     setParts(next)
+  }
+  function added(folder: Session['roots'][number]) {
+    setName(current => current.trim() ? current : folder.name.slice(0, 64))
+    setManage(false)
+    browse(folder.id, [])
   }
   useEffect(() => {
     if (!root) return
@@ -73,7 +70,7 @@ function NewProject({ api, session, choose }: Props) {
   }, [api, root, path])
   async function create(e: FormEvent) {
     e.preventDefault()
-    if (!name.trim() || !listing || saving) return
+    if (!name.trim() || !listing || !selected || saving) return
     setSaving(true)
     try {
       const project = await api<Project>('projects', 'POST', { name: name.trim(), root, path, binding: listing.binding })
@@ -83,13 +80,23 @@ function NewProject({ api, session, choose }: Props) {
       setSaving(false)
     }
   }
+  if (manage) return <div className="stack">
+    <FolderAccess api={api} session={session} added={added} />
+    <button className="secondary" onClick={() => setManage(false)}>返回选择文件夹</button>
+  </div>
   return <form ref={form} className="stack project-form" onSubmit={create}>
     <label>项目名称
       <input placeholder="例如：春季读书会" value={name} maxLength={64} required
         disabled={saving} onChange={e => setName(e.target.value)} />
     </label>
+    {!session.roots.length ? <FolderAccess api={api} session={session} added={added} /> : <>
     <div>
-      <div className="row apart"><h3>选择文件夹</h3><span className="hint"><ShieldCheck />仅限 Mac 已授权目录</span></div>
+      <div className="row apart"><h3>选择文件夹</h3>
+        <button type="button" disabled={saving} className="text-btn" onClick={() => {
+          browse('', [])
+          setManage(true)
+        }}><Settings2 />管理目录</button>
+      </div>
       <div className="picker">
         <nav aria-label="文件夹路径">
           <button type="button" disabled={saving || !root} onClick={() => browse('', [])}><HardDrive />Mac</button>
@@ -112,13 +119,14 @@ function NewProject({ api, session, choose }: Props) {
       </div>
     </div>
     <ErrorNote message={error} />
-    <p className="hint">会话可读取所选文件夹及其子目录。写入需另行授权并逐次审批。</p>
+    <p className="hint"><ShieldCheck />会话可读取所选文件夹及其子目录。写入需另行授权并逐次审批。</p>
     <div className="row apart">
       <span className="chosen-folder"><FolderOpen />{listing ? crumbs.join('/') : '尚未选择文件夹'}</span>
-      <button className="primary" disabled={!listing || !name.trim() || saving}>
+      <button className="primary" disabled={!selected || !listing || !name.trim() || saving}>
         {saving && <LoaderCircle className="spin" />}创建并使用
       </button>
     </div>
+    </>}
   </form>
 }
 
@@ -126,7 +134,6 @@ export function Projects(props: Props & { disabled: boolean }) {
   const { project, session, disabled } = props
   const [panel, setPanel] = useState<'new' | 'saved'>()
   const read = session.device.permissions.includes('read')
-  const authorized = read && session.roots.length > 0
   function choose(value?: Project) {
     setPanel(undefined)
     props.choose(value)
@@ -145,11 +152,15 @@ export function Projects(props: Props & { disabled: boolean }) {
       </>}
     </div>
     {panel && <Modal title={panel === 'new' ? '新建项目' : '选择项目'} close={() => setPanel(undefined)}>
-      {!authorized ? <Authorization read={read} />
+      {!read ? <ReadRequired />
         : panel === 'new' ? <NewProject {...props} choose={choose} />
         : <div className="stack">
           <SavedProjects {...props} choose={choose} />
           <button className="secondary" onClick={() => setPanel('new')}><FolderPlus />新建项目</button>
+          <button className="text-btn" onClick={() => {
+            setPanel(undefined)
+            window.dispatchEvent(new Event('xuan:manage-folders'))
+          }}><Settings2 />管理目录</button>
         </div>}
     </Modal>}
   </>

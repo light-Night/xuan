@@ -20,6 +20,24 @@ async function pair(request, xuan, permissions) {
   return { api, device }
 }
 
+test('folder requests never accept browser paths, decisions or grants', async ({ request, xuan }) => {
+  const { api, device } = await pair(request, xuan, ['chat', 'read'])
+  const { csrf } = await api('GET', 'session')
+  const headers = { Origin: xuan.url, 'X-CSRF-Token': csrf }
+  const post = (data, path = 'api/folder-requests') => request.post(`${xuan.url}/${path}`, { headers, data })
+  for (const data of [{ action: 'add', path: xuan.notes }, { action: 'add', writable: true }, { action: 'add', allow: true }]) {
+    expect((await post(data)).status()).toBe(400)
+  }
+  expect((await post({ action: 'write', root: 'notes' })).status()).toBe(403)
+  const pending = await api('POST', 'folder-requests', { action: 'revoke', root: 'notes' })
+  expect(JSON.stringify(pending)).not.toContain(xuan.notes)
+  expect((await post({ id: pending.id, allow: true }, 'admin/folder-request')).status()).toBe(404)
+  expect((await api('GET', `folder-requests/${pending.id}`)).status).toBe('pending')
+  xuan.admin('POST', 'revoke', { id: device.id })
+  expect(xuan.admin('GET', 'folder-request').pending).toBeNull()
+  expect(xuan.admin('GET', 'config').roots).toEqual(xuan.config.roots)
+})
+
 test('confirmed memory CRUD and Chinese search track the authorized directory', async ({ request, xuan }) => {
   const { api } = await pair(request, xuan, ['chat', 'read', 'memory'])
   const memory = await api('POST', 'memories', { text: '用中文回复' })

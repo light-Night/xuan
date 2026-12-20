@@ -9,6 +9,7 @@ import { Brand, ErrorNote, Modal } from './Shared'
 import { Knowledge, Memories } from './Library'
 import { Conversation } from './Conversation'
 import { Composer } from './Composer'
+import { FolderManager } from './FolderManager'
 
 type Panel = 'memory' | 'knowledge' | 'device'
 export type PageProps = { api: Client; session: Session }
@@ -96,6 +97,7 @@ export function Workspace({ session, refresh, unpair }: {
   return <div className={`workspace ${compact ? 'compact' : ''}`}>
     <div className="desktop">{!compact && !sidebar && nav}</div>
     {sidebar && <Modal title="导航" close={dismiss}>{nav}</Modal>}
+    <FolderManager api={api} session={session} refresh={refresh}>
     <main>
       <header className="topbar">
         <button className="icon mobile" aria-label="打开侧栏" onClick={() => setSidebar(true)}><Menu /></button>
@@ -112,6 +114,7 @@ export function Workspace({ session, refresh, unpair }: {
           <button className="secondary" onClick={() => open()}>新会话</button></div>
         : <Composer key={draft} api={api} session={session} ready={ready} created={created} />}
     </main>
+    </FolderManager>
     {panel && <Modal title={{ memory: '长期记忆', knowledge: '知识库', device: '设备与权限' }[panel]} close={dismiss}>
       {panel === 'knowledge' && <Knowledge session={session} api={api} />}
       {panel === 'memory' && <Memories session={session} api={api} />}
