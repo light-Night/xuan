@@ -4,7 +4,7 @@
 Default HTTP is loopback-only, origin `http://127.0.0.1:8787`, still requires pairing.
 Optional **additional** HTTPS listener: `-tls-listen 127.0.0.1:8443 -cert FILE -key FILE -origin https://your.domain`.
 Local admin uses HTTP over Unix socket `DIR/admin.sock` (0600), no browser access; for Swift and scripts `xuand -data DIR admin GET /admin/devices` or `xuand -data DIR admin POST /admin/invites` with JSON on stdin prints response JSON (nonzero on failure).
-All endpoints use JSON; 2xx success (`{"ok":true}` unless noted), errors `{"error":"message"}`. Opaque string IDs, RFC3339 UTC timestamps. No keys in config or API.
+All endpoints use JSON; 2xx success (`{"ok":true}` unless noted), errors `{"error":"message"}`. Opaque string IDs, RFC3339 UTC timestamps. No keys in configuration or responses. The only credential input is the write-only field on the direct-local model settings route.
 
 ## Browser
 
@@ -24,6 +24,14 @@ Same-origin cookies, `Content-Type: application/json` and `Origin` on POST/PUT/D
 Task `approval` null when absent or viewed by a different device. Status `planned|running|waiting|completed|failed|stopped|interrupted`. Local only disables network, cloud, MCP and command. Each cloud request needs separate approval, including requests containing just the prompt and plan, and each follow-up containing tool results. Sharing and continuing a task require at least its task permissions and `memory` if used. `read` plus selected roots enables automatic retrieval. `memory` is required for memory CRUD; `read` for keyword search (omit `root` to search all authorized folders).
 
 The model-facing tools are `read(root,path)`, `write(root,path,content)`, `search(query)`, `web(url)`, `command(name,args)` and `mcp(server,name,arguments)`. File paths are relative to a root ID. Only the selected, authorized tools are advertised. Approvals last two minutes and are not restored after restart. An interrupted task is never resumed automatically; verify external effects before retrying.
+
+### Model settings
+
+Session field `manageModels` is true only for direct local paired browsers. Access requires the local HTTP origin, loopback peer, origin-bound local cookie, no forwarding headers, and the usual CSRF checks on mutation. HTTPS (including tunnels with loopback peers) is denied on all three routes. Local `chat` grants model management, not extra task capabilities; `/api/session` still omits cloud models unless the device has `cloud`. Model mutations do not change grants, folders, indexes or active jobs' routing and approval snapshots.
+
+* GET `/api/settings/models` → `{"revision":"…","models":[{"id":"…","provider":"ollama","name":"Local","model":"qwen3.5:9b-mlx","url":"http://127.0.0.1:11434"}]}`. First entry is preferred.
+* POST `/api/settings/models` → same result. Send `{"revision":"…","action":"save","fields":{"provider":"openai","name":"Chat","model":"gpt-4.1","url":"https://api.openai.com/v1"},"key":"…"}`; include `id` to edit. `key` is required for a new cloud endpoint, omitted to reuse an existing address's Keychain entry, never accepted for Ollama. No key is copied when changing endpoints. Use `{"revision":"…","action":"default","id":"…"}` or `"action":"remove"` for an existing entry. Keep at least one model. Re-fetch on stale revision (409). Changing a model target allocates a fresh ID so old plans cannot silently use the new destination.
+* GET `/api/settings/ollama` → `{"url":"http://127.0.0.1:11434","tags":["qwen3.5:9b-mlx",…]}` from the first configured local Ollama service, or its standard address. No arbitrary discovery target, redirects or API keys.
 
 ### Projects
 

@@ -37,7 +37,7 @@ export function Composer({ api, session, parent, ready, created }: Props) {
   const fixed = (name: string) => parent?.permissions?.includes(name) || (!!project && name === 'read')
   const models = session.models.filter(m => m.local || can('cloud'))
   const available = models.filter(m => !localOnly || m.local)
-  const model = available.find(m => m.id === selected) ?? available.find(m => m.local) ?? available[0]
+  const model = available.find(m => m.id === selected) ?? available[0]
   const files = permissions.includes('read') || permissions.includes('write')
   const activeRoots = files ? roots.filter(id => session.roots.some(r => r.id === id)) : []
   const count = permissions.length + Number(useMemory)
@@ -78,7 +78,7 @@ export function Composer({ api, session, parent, ready, created }: Props) {
   function toggleLocal() {
     if (!localOnly) {
       setPermissions(permissions.filter(p => !external.includes(p)))
-      setSelected(models.find(m => m.local)?.id ?? '')
+      setSelected('')
     }
     setLocal(!localOnly)
   }
@@ -106,11 +106,15 @@ export function Composer({ api, session, parent, ready, created }: Props) {
           <label className="model">
             <Orbit /><span className="truncate">{model?.model || '无可用模型'}</span><ChevronDown />
             <select value={model?.id ?? ''} aria-label="选择模型" data-testid="model"
-              onChange={e => setSelected(e.target.value)}>
+              onChange={e => {
+                if (e.target.selectedOptions[0]?.dataset.settings) window.dispatchEvent(new Event('xuan:manage-models'))
+                else setSelected(e.target.value)
+              }}>
               {!model && <option value="">无可用模型</option>}
               {models.map(m => <option key={m.id} value={m.id} disabled={localOnly && !m.local}>
                 {m.name} · {m.model} · {m.local ? '本地' : '云端'}
               </option>)}
+              <option data-settings="true" value="__settings__">管理模型与 API…</option>
             </select>
           </label>
           <button type="button" className="tool" data-testid="scope" onClick={() => setShowScope(true)}>
@@ -127,7 +131,7 @@ export function Composer({ api, session, parent, ready, created }: Props) {
         </div>
       </form>
       {(!model || rootIssue) && <p className="hint">
-        {rootIssue || '无可用模型，请检查任务范围或在 Mac 上配置模型。'}
+        {rootIssue || '无可用模型，请检查任务范围或在「设置」中添加模型。'}
       </p>}
       {model && !model.local && <p className="hint">此任务将使用云端模型 {model.name}，请勿在问题中包含敏感信息。</p>}
       <ErrorNote message={error} />

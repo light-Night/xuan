@@ -4,6 +4,7 @@ export type Session = {
   device: Device
   csrf: string
   models: Model[]
+  manageModels?: boolean
   roots: { id: string; name: string; writable?: boolean }[]
 }
 export type Project = { id: string; name: string; root: string; path: string }

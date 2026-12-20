@@ -37,7 +37,7 @@ type Capabilities struct {
 	Cancellation  bool `json:"cancellation"`
 }
 
-// Endpoint is trusted Mac configuration, never supplied by a browser.
+// Endpoint is a validated routing record, not the browser's edit payload.
 // ID is the unique model choice presented to the user. BaseURL includes
 // the version prefix for cloud APIs, e.g. https://api.openai.com/v1.
 type Endpoint struct {

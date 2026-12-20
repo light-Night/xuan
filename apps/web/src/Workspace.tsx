@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import {
   BookOpen, Brain, ChevronUp, Ellipsis, FolderOpen, History, LogOut, Menu, MessageSquare,
-  MonitorSmartphone, PanelLeft, Plus, ShieldCheck, X,
+  MonitorSmartphone, PanelLeft, Plus, Settings, ShieldCheck, X,
 } from 'lucide-react'
 import { createClient, errorText, grants, statuses, type Client, type Session, type Task } from './api'
 import { useTasks } from './useTasks'
@@ -10,8 +10,9 @@ import { Knowledge, Memories } from './Library'
 import { Conversation } from './Conversation'
 import { Composer } from './Composer'
 import { FolderManager } from './FolderManager'
+import { ModelSettings } from './ModelSettings'
 
-type Panel = 'memory' | 'knowledge' | 'device'
+type Panel = 'memory' | 'knowledge' | 'device' | 'settings'
 export type PageProps = { api: Client; session: Session }
 const connections = { connecting: '连接中', online: 'Mac 已连接', retry: '正在重连' }
 
@@ -32,7 +33,7 @@ function Device({ api, session, done }: PageProps & { done: () => void }) {
   return <div className="stack">
     <h3><MonitorSmartphone />{session.device.name}</h3>
     <div className="tags">{session.device.permissions.map(p => <span key={p}>{grants[p] || p}</span>)}</div>
-    <p className="hint">权限、模型和目录由 Mac 上的 Xuan 管理。解除配对会停止此浏览器正在执行的任务。</p>
+    <p className="hint">权限在 Mac 上配对时授予。解除配对会停止此浏览器正在执行的任务。</p>
     {confirm ? <div className="row">
       <button className="secondary" disabled={busy} onClick={() => setConfirm(false)}>取消</button>
       <button className="danger" disabled={busy} onClick={logout}>确认解除配对</button>
@@ -56,8 +57,13 @@ export function Workspace({ session, refresh, unpair }: {
   const dismiss = useCallback(() => { setPanel(undefined); setSidebar(false) }, [])
   useEffect(() => {
     const change = () => { setHash(location.hash); dismiss() }
+    const settings = () => setPanel('settings')
     window.addEventListener('hashchange', change)
-    return () => window.removeEventListener('hashchange', change)
+    window.addEventListener('xuan:manage-models', settings)
+    return () => {
+      window.removeEventListener('hashchange', change)
+      window.removeEventListener('xuan:manage-models', settings)
+    }
   }, [dismiss])
 
   function open(task?: Task) {
@@ -88,6 +94,7 @@ export function Workspace({ session, refresh, unpair }: {
           <span className={`dot ${task.status}`} title={statuses[task.status]} aria-label={statuses[task.status]} />}
       </button>)}
     </div>
+    <nav><button onClick={() => show('settings')}><Settings />设置</button></nav>
     <button className="device" onClick={() => show('device')}>
       <span className="avatar"><MonitorSmartphone /></span>
       <span className="truncate">{session.device.name}<small>设备与权限</small></span><ChevronUp />
@@ -115,7 +122,12 @@ export function Workspace({ session, refresh, unpair }: {
         : <Composer key={draft} api={api} session={session} ready={ready} created={created} />}
     </main>
     </FolderManager>
-    {panel && <Modal title={{ memory: '长期记忆', knowledge: '知识库', device: '设备与权限' }[panel]} close={dismiss}>
+    {panel && <Modal title={{ memory: '长期记忆', knowledge: '知识库', device: '设备与权限', settings: '设置' }[panel]} close={dismiss}>
+      {panel === 'settings' && <ModelSettings session={session} api={api} refresh={refresh}
+        device={() => show('device')} folders={() => {
+          dismiss()
+          window.dispatchEvent(new Event('xuan:manage-folders'))
+        }} />}
       {panel === 'knowledge' && <Knowledge session={session} api={api} />}
       {panel === 'memory' && <Memories session={session} api={api} />}
       {panel === 'device' && <Device session={session} api={api} done={() => unpair('')} />}

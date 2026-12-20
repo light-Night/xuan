@@ -7,6 +7,11 @@ export async function mockOllama() {
   const replies = []
   const requests = []
   const server = createServer(async (req, res) => {
+    if (req.method === 'GET' && req.url === '/api/tags') {
+      return res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({
+        models: ['xuan-test', 'qwen3.5:9b-mlx', 'mock:cloud'].map(name => ({ name })),
+      }))
+    }
     if (req.method !== 'POST' || req.url !== '/api/chat') {
       return res.writeHead(404).end()
     }
@@ -23,7 +28,7 @@ export async function mockOllama() {
     requests.push(call)
     res.on('close', () => { call.cancelled = !res.writableEnded })
     const reply = replies.shift()
-    if (!reply || body.stream !== true || body.model !== 'xuan-test') {
+    if (!reply || body.stream !== true || body.model !== (reply.model ?? 'xuan-test')) {
       return res.writeHead(400).end('Unexpected model call')
     }
 

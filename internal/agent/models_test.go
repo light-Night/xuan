@@ -1,0 +1,160 @@
+package agent
+
+import (
+	"errors"
+	"os"
+	"reflect"
+	"strings"
+	"testing"
+
+	"xuan/internal/providers"
+)
+
+func TestModelChangesKeepPolicyAndApprovals(t *testing.T) {
+	c, d := controller(t)
+	ctx := t.Context()
+	cfg := c.Config()
+	cfg.Roots = []Root{{ID: "notes", Name: "笔记", Path: t.TempDir(), Writable: true}}
+	cfg.SearchURL = "https://search.invalid/"
+	cfg.Models[0].Capabilities = providers.Capabilities{Streaming: true, Cancellation: true, ContextTokens: 16384}
+	if err := c.Configure(ctx, cfg); err != nil {
+		t.Fatal(err)
+	}
+	const key = "synthetic-credential"
+	const base = "https://example.invalid/custom/v1"
+	change := ModelChange{Action: "save", Revision: ModelRevision(cfg.Models),
+		Fields: &ModelFields{Name: "在线", Provider: providers.OpenAI, Model: "test", URL: base + "///"}}
+	var writes int
+	save := func(account, value string) error {
+		writes++
+		if account != base || value != key {
+			t.Error("incorrect account or secret")
+		}
+		return nil
+	}
+	if err := c.changeModel(ctx, d.ID, change, key, save); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.changeModel(ctx, d.ID, change, key, save); !errors.Is(err, ErrState) || writes != 1 {
+		t.Fatal("stale change reached Keychain", err)
+	}
+	cloud := c.Config().Models[1]
+	task, err := c.Plan(ctx, d, Spec{Prompt: "hello", Model: cloud.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Run(ctx, d, task.ID, nil); err != nil {
+		t.Fatal(err)
+	}
+	a := waitStatus(t, c, d, task.ID, "waiting").Approval
+	if a == nil || !strings.Contains(a.Summary, base) {
+		t.Fatal("expected consent for original endpoint")
+	}
+	set := func(action, id string, fields *ModelFields) {
+		t.Helper()
+		edit := ModelChange{Action: action, ID: id, Fields: fields, Revision: ModelRevision(c.Config().Models)}
+		if err := c.changeModel(ctx, d.ID, edit, "", save); err != nil {
+			t.Fatal(err)
+		}
+	}
+	set("default", cloud.ID, nil)
+	if plan, err := c.Plan(ctx, d, Spec{Prompt: "test"}); err != nil || plan.Model != cloud.ID {
+		t.Fatal("new default not active", err)
+	}
+	if plan, err := c.Plan(ctx, d, Spec{Prompt: "test", LocalOnly: true}); err != nil || plan.Model != "local" {
+		t.Fatal("ignored local mode", err)
+	}
+	d.Permissions = []string{"chat"}
+	if _, err := c.Plan(ctx, d, Spec{Prompt: "test", Model: cloud.ID}); !errors.Is(err, providers.ErrLocalOnly) {
+		t.Fatal("model change granted cloud access", err)
+	}
+	set("remove", cloud.ID, nil)
+	if err := c.Decide(ctx, d, task.ID, a.ID, false); err != nil {
+		t.Fatal("active approval lost", err)
+	}
+	waitStatus(t, c, d, task.ID, "failed")
+	plan, err := c.Plan(ctx, d, Spec{Prompt: "test", LocalOnly: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	set("save", "local", &ModelFields{Name: "本机", Provider: providers.Ollama, URL: cfg.Models[0].BaseURL, Model: "qwen:7b-mlx"})
+	if err := c.Run(ctx, d, plan.ID, nil); !errors.Is(err, providers.ErrUnavailable) {
+		t.Fatal("old plan retargeted", err)
+	}
+	var raw string
+	if err := c.store.DB.QueryRow("SELECT config FROM settings WHERE id=1").Scan(&raw); err != nil || strings.Contains(raw, key) {
+		t.Fatal("unexpected settings contents", err)
+	}
+	restored, err := New(c.store, c.Knowledge, c.dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer restored.Close()
+	got := restored.SavedConfig()
+	if !reflect.DeepEqual(got, c.SavedConfig()) || !reflect.DeepEqual(got.Roots, cfg.Roots) ||
+		got.SearchURL != cfg.SearchURL || got.Models[0].Capabilities != cfg.Models[0].Capabilities ||
+		got.Models[0].Model != "qwen:7b-mlx" || writes != 1 {
+		t.Fatal("model or unrelated settings lost")
+	}
+}
+
+func TestModelChangeRetainsDisconnectedRoot(t *testing.T) {
+	c, d := controller(t)
+	cfg := c.Config()
+	cfg.Roots = []Root{{ID: "offline", Path: t.TempDir()}}
+	if err := c.Configure(t.Context(), cfg); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(cfg.Roots[0].Path); err != nil {
+		t.Fatal(err)
+	}
+	restored, err := New(c.store, c.Knowledge, c.dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer restored.Close()
+	restored.Check = c.Check
+	edit := ModelChange{Revision: ModelRevision(cfg.Models), Action: "save",
+		Fields: &ModelFields{Name: "local", Model: "test", Provider: providers.Ollama, URL: cfg.Models[0].BaseURL}}
+	if err := restored.ChangeModel(t.Context(), d.ID, edit, ""); err != nil {
+		t.Fatal(err)
+	}
+	again, err := New(c.store, c.Knowledge, c.dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer again.Close()
+	if len(again.Config().Roots) != 0 || !reflect.DeepEqual(again.SavedConfig().Roots, cfg.Roots) {
+		t.Fatal("disconnected directory was reactivated or lost")
+	}
+}
+
+func TestModelCredentialValidationAndFailure(t *testing.T) {
+	c, d := controller(t)
+	cfg := c.Config()
+	revision := ModelRevision(cfg.Models)
+	const secret = "not-a-real-key"
+	writes := 0
+	save := func(account, value string) error {
+		writes++
+		return errors.New(secret)
+	}
+	for _, fields := range []ModelFields{
+		{"local", "test", providers.Ollama, cfg.Models[0].BaseURL},
+		{"cloud", "test", providers.OpenAI, "http://insecure.invalid/v1"},
+		{"cloud", "test", providers.Anthropic, "https://user@host.invalid/v1"},
+		{"cloud", "test", providers.Gemini, "https://host.invalid/?key=x"},
+		{"cloud", "models/test", providers.Gemini, "https://host.invalid/v1beta"},
+		{"cloud", "test", providers.OpenAI, "https://host.invalid/" + secret},
+	} {
+		edit := ModelChange{Action: "save", Revision: revision, Fields: &fields}
+		if err := c.changeModel(t.Context(), d.ID, edit, secret, save); err == nil || writes != 0 {
+			t.Fatal("accepted invalid model")
+		}
+	}
+	edit := ModelChange{Action: "save", Revision: revision, Fields: &ModelFields{"test", "test", providers.OpenAI, "https://test.invalid/v1"}}
+	err := c.changeModel(t.Context(), d.ID, edit, secret, save)
+	if err != providers.ErrKeychain || writes != 1 || ModelRevision(c.Config().Models) != revision {
+		t.Fatal("keychain failure leaked or changed configuration")
+	}
+}

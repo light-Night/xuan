@@ -8,7 +8,8 @@ fi
 
 cd "$(dirname "$0")"
 root="$(cd ../.. && pwd)"
-make -C "$root" build
+# xuand writes web model credentials through Security.framework.
+CGO_ENABLED=1 make -C "$root" build
 swift build -c release --product Xuan
 bin="$(swift build -c release --show-bin-path)"
 

@@ -32,6 +32,7 @@ type Controller struct {
 	Check       func(context.Context, string) (access.Device, error)
 	store       *store.Store
 	dir         string
+	modelMu     sync.Mutex // model writers only; Keychain authorization may block
 	mu          sync.Mutex
 	policy      *policy
 	folders     folderRequests

@@ -95,6 +95,7 @@ func (s Server) Admin() http.Handler {
 
 func (s Server) Public(web fs.FS) http.Handler {
 	mux := http.NewServeMux()
+	s.modelRoutes(mux)
 	mux.Handle("GET /api/session", endpoint(s.session))
 	mux.Handle("GET /api/projects", endpoint(func(r *http.Request, d access.Device) (any, error) {
 		projects, err := s.Agent.Projects(r.Context(), d)
@@ -202,7 +203,8 @@ func (s Server) session(r *http.Request, d access.Device) (any, error) {
 			roots = append(roots, object{"id": root.ID, "name": root.Name, "writable": root.Writable})
 		}
 	}
-	return object{"device": d, "csrf": access.CSRFFrom(r.Context()), "models": models, "roots": roots}, nil
+	return object{"device": d, "csrf": access.CSRFFrom(r.Context()), "models": models,
+		"manageModels": directModelAccess(r), "roots": roots}, nil
 }
 
 func (s Server) memories(r *http.Request, d access.Device) (any, error) {

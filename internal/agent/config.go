@@ -142,6 +142,8 @@ func (c *Controller) SavedConfig() Config {
 }
 
 func (c *Controller) Configure(ctx context.Context, cfg Config) error {
+	c.modelMu.Lock()
+	defer c.modelMu.Unlock()
 	p, err := compile(cfg, c.dir)
 	if err != nil {
 		return err
