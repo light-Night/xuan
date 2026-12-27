@@ -353,10 +353,14 @@ func (c *Controller) execute(j *job, t *store.Task) error {
 	if err != nil {
 		return err
 	}
-	// Allow limited path correction in read-only exchanges, never replay a
-	// batch or continue past a failed approval or side-effecting operation.
-	corrections := 2
-	for turn := 0; turn < 16; turn++ {
+	// Let the model work around failed reads in read-only exchanges. Never
+	// replay a batch or continue past a failed approval or side effect.
+	failedTurns := 0
+	for turn := range maxTurns {
+		last := turn == maxTurns-1
+		if last {
+			req.Messages[0].Content += lastTurnNotice
+		}
 		setPlanStep(t, "answer", "running", "")
 		selected, estPrompt, err := c.consent(j, t, &req)
 		if err != nil {
@@ -368,7 +372,7 @@ func (c *Controller) execute(j *job, t *store.Task) error {
 		reply := providers.Message{Role: "assistant"}
 		start := len(t.Answer)
 		var pending strings.Builder
-		var last time.Time
+		var flushed time.Time
 		var reported *providers.Usage
 		flush := func() error {
 			if pending.Len() == 0 {
@@ -376,7 +380,7 @@ func (c *Controller) execute(j *job, t *store.Task) error {
 			}
 			err := c.store.Delta(t, pending.String())
 			pending.Reset()
-			last = time.Now()
+			flushed = time.Now()
 			return err
 		}
 		err = j.policy.router.Stream(j.ctx, req, func(d providers.Delta) error {
@@ -398,7 +402,7 @@ func (c *Controller) execute(j *job, t *store.Task) error {
 				return errLimit
 			}
 			pending.WriteString(d.Text)
-			if time.Since(last) >= 40*time.Millisecond || pending.Len() >= 1024 {
+			if time.Since(flushed) >= 40*time.Millisecond || pending.Len() >= 1024 {
 				return flush()
 			}
 			return nil
@@ -410,27 +414,39 @@ func (c *Controller) execute(j *job, t *store.Task) error {
 		if err != nil || len(reply.ToolCalls) == 0 {
 			return err
 		}
+		if last {
+			return errLimit
+		}
 		reply.Content = t.Answer[start:]
 		req.Messages = append(req.Messages, reply)
 		setPlanStep(t, "answer", "pending", "")
-		for _, call := range reply.ToolCalls {
-			if call.Name != tools.Read && call.Name != tools.List && call.Name != tools.Find {
-				corrections = 0
-			}
-		}
+		recoverable := !slices.ContainsFunc(reply.ToolCalls, func(call providers.ToolCall) bool { return !readOnly(call) })
+		succeeded := false
+		var failure error
 		for _, call := range reply.ToolCalls {
 			stepID := "tool-" + rand.Text()[:6]
 			result, err := c.tool(j, t, call, stepID)
-			if j.workdir != nil && corrections > 0 && (err == tools.ErrPath || err == errProjectRoot) {
-				corrections--
-				result = `Error: incorrect project path or root. Omit root. Use list with {"path":"."} to find the file. If unavailable, ask for its relative path.`
-				setPlanStep(t, stepID, "failed", "路径有误，自动重试")
-				err = c.store.Save(t, "tool_error", call.Name+" · "+SafeError(err))
-			}
-			if err != nil {
-				return err
+			if err == nil {
+				succeeded = true
+			} else {
+				if recoverable {
+					result = recovery(j.ctx, call, err, j.workdir != nil)
+				}
+				if result == "" {
+					return err
+				}
+				failure = err
+				setPlanStep(t, stepID, "failed", "未成功，交由模型换其他方式处理")
+				if err := c.store.Save(t, "tool_error", call.Name+" · "+SafeError(err)); err != nil {
+					return err
+				}
 			}
 			req.Messages = append(req.Messages, providers.Message{Role: "tool", ToolID: call.ID, Content: result})
+		}
+		if succeeded {
+			failedTurns = 0
+		} else if failedTurns++; failedTurns > maxFailedTurns {
+			return failure
 		}
 	}
 	return errLimit

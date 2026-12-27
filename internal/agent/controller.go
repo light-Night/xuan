@@ -41,6 +41,7 @@ type Controller struct {
 	indexCancel context.CancelFunc
 	indexDone   chan struct{}
 	jobs        map[string]*job
+	budget      time.Duration
 	closing     bool
 	wg          sync.WaitGroup
 }
@@ -48,6 +49,7 @@ type Controller struct {
 type job struct {
 	ctx     context.Context
 	cancel  context.CancelFunc
+	budget  *budget // guarded by Controller.mu
 	device  string
 	policy  *policy
 	workdir *tools.Folder
@@ -361,8 +363,8 @@ func (c *Controller) Run(ctx context.Context, d access.Device, id string, steps 
 
 func (c *Controller) launchLocked(t store.Task, deviceID string, workdir *tools.Folder) {
 	id := t.ID
-	run, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
-	j := &job{ctx: run, cancel: cancel, device: deviceID, policy: c.policy, workdir: workdir}
+	run, cancel, budget := withBudget(context.Background(), c.budget)
+	j := &job{ctx: run, cancel: cancel, budget: budget, device: deviceID, policy: c.policy, workdir: workdir}
 	c.jobs[id] = j
 	c.wg.Add(1)
 	go func() {
@@ -376,7 +378,9 @@ func (c *Controller) launchLocked(t store.Task, deviceID string, workdir *tools.
 		switch {
 		case c.closing:
 			t.Status, t.Error = "interrupted", "服务已停止，外部操作结果可能未知"
-		case errors.Is(j.ctx.Err(), context.Canceled):
+		case err != nil && timedOut(j.ctx):
+			t.Status, t.Error = "failed", SafeError(context.DeadlineExceeded)
+		case j.ctx.Err() != nil && !timedOut(j.ctx):
 			t.Status, t.Error = "stopped", "任务已停止；已执行的外部操作无法撤回"
 		case err != nil:
 			t.Status, t.Error = "failed", SafeError(err)
@@ -534,6 +538,7 @@ func (c *Controller) wait(j *job, t *store.Task, a store.Approval, cloud chan bo
 	j.approval, j.cloud = &a, cloud
 	t.Status = "waiting"
 	markWaitingStep(t, a.Kind)
+	j.budget.pause()
 	return c.store.Save(t, "waiting", a.Kind+" · 等待确认")
 }
 
@@ -566,6 +571,7 @@ func (c *Controller) Decide(ctx context.Context, d access.Device, id, approval s
 		return err
 	}
 	j.approval = nil
+	j.budget.resume()
 	if j.cloud != nil {
 		j.cloud <- allow
 		return nil

@@ -336,3 +336,32 @@ func TestTokenUsageExtractionAllProviders(t *testing.T) {
 		})
 	}
 }
+
+func TestIdleLimitAllowsSlowStreamsButNotSilence(t *testing.T) {
+	const idle = 300 * time.Millisecond
+	for _, tc := range []struct {
+		name   string
+		frames int
+		want   error
+	}{{"slow", 8, nil}, {"silent after start", 1, context.DeadlineExceeded}, {"no response", 0, context.DeadlineExceeded}} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := mockRouter(t, Ollama, func(w http.ResponseWriter, req *http.Request) {
+				io.Copy(io.Discard, req.Body)
+				for range tc.frames {
+					fmt.Fprintln(w, `{"message":{"content":"x"},"done":false}`)
+					w.(http.Flusher).Flush()
+					time.Sleep(idle / 4)
+				}
+				if tc.want != nil {
+					<-req.Context().Done()
+					return
+				}
+				fmt.Fprintln(w, `{"done":true}`)
+			})
+			r.idle = idle
+			if err := r.Stream(t.Context(), chat(), ignore); !errors.Is(err, tc.want) {
+				t.Fatal(err)
+			}
+		})
+	}
+}
