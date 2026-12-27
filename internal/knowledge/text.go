@@ -92,10 +92,7 @@ func phrase(term string) string {
 	return `"` + strings.ReplaceAll(tokenize(term), `"`, `""`) + `"`
 }
 
-// Use overlapping Han bigrams and whole non-Han words as independent BM25
-// phrases. E.g. “西湖游船几点开？” can match “西湖的游船” even though the
-// question, punctuation and intervening characters differ.
-func promptExpr(prompt string) string {
+func promptTerms(prompt string) []string {
 	seen := make(map[string]bool)
 	var terms []string
 	add := func(term string) {
@@ -136,6 +133,14 @@ func promptExpr(prompt string) string {
 		}
 	}
 	flush()
+	return terms
+}
+
+// Use overlapping Han bigrams and whole non-Han words as independent BM25
+// phrases. E.g. “西湖游船几点开？” can match “西湖的游船” even though the
+// question, punctuation and intervening characters differ.
+func promptExpr(prompt string) string {
+	terms := promptTerms(prompt)
 	// Bound FTS expression cost without discarding a question placed after
 	// a long block of context.
 	const half = 32

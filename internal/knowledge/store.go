@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"database/sql"
 	"errors"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -87,6 +88,51 @@ func (s *Store) ListMemories(ctx context.Context) ([]Memory, error) {
 		memories = append(memories, m)
 	}
 	return memories, rows.Err()
+}
+
+// RelevantMemories returns up to limit memories most relevant to prompt.
+// When the total count is already within limit, all memories are returned.
+func (s *Store) RelevantMemories(ctx context.Context, prompt string, limit int) ([]Memory, error) {
+	all, err := s.ListMemories(ctx)
+	if err != nil || limit <= 0 || len(all) <= limit {
+		return all, err
+	}
+	terms := promptTerms(prompt)
+	if len(terms) == 0 {
+		return all[:limit], nil
+	}
+	type scored struct {
+		mem   Memory
+		score int
+		order int
+	}
+	var matched []scored
+	for i, m := range all {
+		lower := strings.ToLower(m.Text)
+		hits := 0
+		for _, term := range terms {
+			if strings.Contains(lower, term) {
+				hits++
+			}
+		}
+		if hits > 0 {
+			matched = append(matched, scored{mem: m, score: hits, order: i})
+		}
+	}
+	slices.SortFunc(matched, func(a, b scored) int {
+		if a.score != b.score {
+			return b.score - a.score
+		}
+		return a.order - b.order
+	})
+	if len(matched) > limit {
+		matched = matched[:limit]
+	}
+	out := make([]Memory, len(matched))
+	for i, item := range matched {
+		out[i] = item.mem
+	}
+	return out, nil
 }
 
 func validText(text string) bool {

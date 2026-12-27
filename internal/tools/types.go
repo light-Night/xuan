@@ -15,6 +15,7 @@ const (
 	List        = "list"
 	Find        = "find"
 	Write       = "write"
+	Edit        = "edit"
 	Web         = "web"
 	Search      = "search"
 	CommandKind = "command"
@@ -64,6 +65,8 @@ type Call struct {
 	Root      string          `json:"root,omitempty"`
 	Path      string          `json:"path,omitempty"`
 	Content   string          `json:"content,omitempty"`
+	OldText   string          `json:"old_text,omitempty"`
+	NewText   string          `json:"new_text,omitempty"`
 	URL       string          `json:"url,omitempty"`
 	Query     string          `json:"query,omitempty"`
 	Name      string          `json:"name,omitempty"`

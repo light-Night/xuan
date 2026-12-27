@@ -163,6 +163,44 @@ func (e *Engine) preview(s Scope, c Call) (snapshot, string, error) {
 	return v, diff.String(), nil
 }
 
+func (e *Engine) previewEdit(s Scope, c Call) (snapshot, string, string, error) {
+	if c.OldText == "" || c.OldText == c.NewText || !validText(c.OldText) || !validText(c.NewText) {
+		return snapshot{}, "", "", ErrInvalid
+	}
+	dir, err := e.parent(s, c)
+	if err != nil {
+		return snapshot{}, "", "", err
+	}
+	defer dir.Close()
+	v, err := e.inspect(dir, c, s.Device.Read && s.Task.Read && e.cfg.Allow.Read)
+	if err != nil {
+		return snapshot{}, "", "", err
+	}
+	if v.info == nil {
+		return snapshot{}, "", "", ErrPath
+	}
+	if strings.Count(v.text, c.OldText) != 1 {
+		return snapshot{}, "", "", ErrInvalid
+	}
+	updated := strings.Replace(v.text, c.OldText, c.NewText, 1)
+	if int64(len(updated)) > e.cfg.MaxBytes {
+		return snapshot{}, "", "", ErrLimit
+	}
+	var diff strings.Builder
+	diff.WriteString("--- " + c.Path + "\n")
+	diff.WriteString("+++ " + c.Path + "\n")
+	for i, text := range []string{c.OldText, c.NewText} {
+		for line := range strings.Lines(text) {
+			diff.WriteByte("-+"[i])
+			diff.WriteString(line)
+			if !strings.HasSuffix(line, "\n") {
+				diff.WriteString("\n\\ No newline at end of file\n")
+			}
+		}
+	}
+	return v, diff.String(), updated, nil
+}
+
 func (e *Engine) file(ctx context.Context, s Scope, c Call, before snapshot) (Result, error) {
 	dir, err := e.parent(s, c)
 	if err != nil {
