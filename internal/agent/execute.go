@@ -134,6 +134,9 @@ func (c *Controller) prepare(j *job, t *store.Task) (providers.Request, error) {
 	if t.Project != nil {
 		req.Messages[0].Content += ` The project folder is already selected. Omit root. Use paths relative to this folder, without a leading slash or the project folder name. If a path is unknown, use list with {"path":"."} and then list subfolders as needed, or use find to locate a file by name. Never guess filenames. If a required file cannot be found, ask the user for its relative path. Use only declared tools.`
 	}
+	if t.Fast {
+		req.Messages[0].Content += " Fast mode is enabled: answer directly and concisely; only call a tool if strictly necessary."
+	}
 	if t.Skill != nil {
 		req.Messages[0].Content += "\n\n请遵循已选技能「" + t.Skill.Name + "」：" + t.Skill.Instructions
 	}
@@ -168,7 +171,7 @@ func (c *Controller) prepare(j *job, t *store.Task) (providers.Request, error) {
 		}
 		setPlanStep(t, "memory", "completed", fmt.Sprintf("参考 %d 条记忆", len(memories)))
 	}
-	if slices.Contains(t.Permissions, "read") && len(t.Roots) > 0 {
+	if !t.Fast && slices.Contains(t.Permissions, "read") && len(t.Roots) > 0 {
 		setPlanStep(t, "retrieval", "running", "")
 		search := c.Knowledge.SearchPrompt
 		if f := j.workdir; f != nil {
@@ -393,16 +396,26 @@ func (c *Controller) execute(j *job, t *store.Task) error {
 		reply := providers.Message{Role: "assistant"}
 		start := len(t.Answer)
 		var pending strings.Builder
+		var pendingThought strings.Builder
 		var flushed time.Time
 		var reported *providers.Usage
 		flush := func() error {
-			if pending.Len() == 0 {
-				return nil
+			if pendingThought.Len() > 0 {
+				err := c.store.ThinkingDelta(t, pendingThought.String())
+				pendingThought.Reset()
+				if err != nil {
+					return err
+				}
 			}
-			err := c.store.Delta(t, pending.String())
-			pending.Reset()
+			if pending.Len() > 0 {
+				err := c.store.Delta(t, pending.String())
+				pending.Reset()
+				if err != nil {
+					return err
+				}
+			}
 			flushed = time.Now()
-			return err
+			return nil
 		}
 		err = j.policy.router.Stream(j.ctx, req, func(d providers.Delta) error {
 			if err := j.ctx.Err(); err != nil {
@@ -418,6 +431,15 @@ func (c *Controller) execute(j *job, t *store.Task) error {
 					return errLimit
 				}
 				reply.ToolCalls = append(reply.ToolCalls, *d.ToolCall)
+			}
+			if d.Thought != "" && len(t.Thinking)+pendingThought.Len()+len(d.Thought) <= 512<<10 {
+				pendingThought.WriteString(d.Thought)
+				if time.Since(flushed) >= 40*time.Millisecond || pendingThought.Len() >= 1024 {
+					return flush()
+				}
+			}
+			if d.Text == "" {
+				return nil
 			}
 			if pending.Len()+len(t.Answer)+len(d.Text) > 512<<10 {
 				return errLimit

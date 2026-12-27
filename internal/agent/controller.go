@@ -67,6 +67,7 @@ type Spec struct {
 	Permissions []string `json:"permissions"`
 	Roots       []string `json:"roots"`
 	UseMemory   bool     `json:"useMemory"`
+	Fast        bool     `json:"fast,omitempty"`
 	SkillID     string   `json:"skillId,omitempty"`
 	AutoRun     bool     `json:"autoRun,omitempty"`
 }
@@ -79,7 +80,7 @@ func buildInitialPlan(t store.Task) []store.PlanStep {
 	if t.UseMemory {
 		plan = append(plan, store.PlanStep{ID: "memory", Title: "结合已确认的长期记忆", Status: "pending"})
 	}
-	if slices.Contains(t.Permissions, "read") && len(t.Roots) > 0 {
+	if !t.Fast && slices.Contains(t.Permissions, "read") && len(t.Roots) > 0 {
 		title := "检索已选目录内容"
 		if t.Project != nil {
 			title = "检索项目资料"
@@ -222,7 +223,7 @@ func (c *Controller) createTask(ctx context.Context, d access.Device, in Spec, a
 	}
 	t := store.Task{
 		ID: rand.Text(), DeviceID: d.ID, ParentID: in.ParentID, CreatedAt: time.Now().UTC(), Status: "planned",
-		Prompt: prompt, Model: in.Model, LocalOnly: in.LocalOnly, UseMemory: in.UseMemory,
+		Prompt: prompt, Model: in.Model, LocalOnly: in.LocalOnly, UseMemory: in.UseMemory, Fast: in.Fast,
 		Permissions: append([]string{}, in.Permissions...), Roots: append([]string{}, in.Roots...),
 		Citations: []store.Citation{},
 	}

@@ -204,3 +204,25 @@ details .citations { margin-top: 12px; }
   .step .icon { width: 22px; }
   .plan .primary { padding-inline: 12px; }
 }
+
+.thinking-box {
+  margin: 8px 0 10px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--surface-2, rgba(127, 127, 127, 0.06));
+  padding: 6px 12px;
+}
+
+.thinking-body {
+  margin-top: 6px;
+  white-space: pre-wrap;
+  font-size: 13px;
+  line-height: 1.55;
+  color: var(--muted);
+}
+
+.composer .tool.active {
+  border-color: var(--accent);
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 10%, transparent);
+}

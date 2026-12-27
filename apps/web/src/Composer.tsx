@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
 import {
   ArrowUp, ChevronDown, FilePenLine, Folder, Lightbulb, ListChecks, LoaderCircle,
-  LockKeyhole, MessageSquare, Orbit, ShieldCheck, SlidersHorizontal, Sparkles, X,
+  LockKeyhole, MessageSquare, Orbit, ShieldCheck, SlidersHorizontal, Sparkles, X, Zap,
 } from 'lucide-react'
 import { errorText, grants, projectPath, type Project, type Skill, type Task } from './api'
 import { Projects } from './Projects'
@@ -57,6 +57,7 @@ export function Composer({ api, session, parent, initialProject, threads, open, 
   const [roots, setRoots] = useState<string[]>(parent?.roots ?? (initialProject ? [initialProject.root] : []))
   const [project, setProject] = useState(parent?.project ?? initialProject)
   const [useMemory, setMemory] = useState(() => parent?.useMemory ?? (Boolean(initialProject) && can('memory')))
+  const [fast, setFast] = useState(() => Boolean(parent?.fast))
   const [selected, setSelected] = useState(parent?.model ?? '')
   const [skill, setSkill] = useState<Skill>()
   const [skills, setSkills] = useState<Skill[]>([])
@@ -128,6 +129,7 @@ export function Composer({ api, session, parent, initialProject, threads, open, 
       const task = await api<Task>('tasks', 'POST', {
         prompt: prompt.trim(), parentId: parent?.id || '', model: model.id, localOnly,
         permissions, roots: activeRoots, useMemory, autoRun: true,
+        ...(fast && { fast: true }),
         ...(skill && { skillId: skill.id }),
         ...(project && { projectId: project.id }),
       })
@@ -212,6 +214,11 @@ export function Composer({ api, session, parent, initialProject, threads, open, 
           </label>
           <button type="button" className="tool" data-testid="scope" onClick={() => setShowScope(true)}>
             <SlidersHorizontal />任务范围{count > 0 && <b>{count}</b>}
+          </button>
+          <button type="button" className={`tool${fast ? ' active' : ''}`} data-testid="fast-mode"
+            aria-pressed={fast} title="跳过自动检索，直接快速作答"
+            onClick={() => setFast(v => !v)}>
+            <Zap />快速
           </button>
           <span className="spacer" />
           <button type="button" aria-label={localOnly ? '仅本地模式' : '允许外部访问'} className="privacy"

@@ -129,6 +129,7 @@ type Usage struct {
 
 type Delta struct {
 	Text     string
+	Thought  string
 	ToolCall *ToolCall // complete call only; never executed by this package
 	Usage    *Usage    // emitted at stream completion when reported by the model
 }

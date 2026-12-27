@@ -52,11 +52,13 @@ type Task struct {
 	Permissions []string    `json:"permissions"`
 	Roots       []string    `json:"roots"`
 	UseMemory   bool        `json:"useMemory"`
+	Fast        bool        `json:"fast,omitempty"`
 	Skill       *Skill      `json:"skill,omitempty"`
 	Steps       []string    `json:"steps"`
 	Plan        []PlanStep  `json:"plan,omitempty"`
 	Status      string      `json:"status"`
 	Reason      string      `json:"reason"`
+	Thinking    string      `json:"thinking,omitempty"`
 	Answer      string      `json:"answer"`
 	Error       string      `json:"error"`
 	CreatedAt   time.Time   `json:"createdAt"`
@@ -333,6 +335,11 @@ func (s *Store) Save(t *Task, kind, summary string) error {
 func (s *Store) Delta(t *Task, text string) error {
 	t.Answer += text
 	return s.persist(t, Event{TaskID: t.ID, Type: "delta", Text: text}, "", "")
+}
+
+func (s *Store) ThinkingDelta(t *Task, text string) error {
+	t.Thinking += text
+	return s.persist(t, Event{TaskID: t.ID, Type: "thinking", Text: text}, "", "")
 }
 
 func (s *Store) persist(t *Task, event Event, kind, summary string) error {

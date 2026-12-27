@@ -277,6 +277,10 @@ export function Conversation({ task, tasks, api, session, ready, created, open, 
               <summary>引用来源 · {turn.citations.length} 条<ChevronDown /></summary>
               <Citations items={turn.citations} session={session} />
             </details>}
+            {turn.thinking && <details className="thinking-box" open={turn.status === 'running' && !turn.answer} data-testid={isLatest ? 'thinking' : undefined}>
+              <summary>思考过程<ChevronDown /></summary>
+              <div className="thinking-body">{turn.thinking}</div>
+            </details>}
             {turn.answer && <Answer task={turn} isLatest={isLatest} />}
             {turn.status === 'running' && <p className="pending">
               <LoaderCircle className="spin" />

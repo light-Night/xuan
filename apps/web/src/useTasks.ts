@@ -11,7 +11,9 @@ export function applyEvent(tasks: Task[], event: StreamEvent): Task[] {
   const previous = tasks[index]
   result[index] = event.type === 'task'
     ? event.task
-    : { ...previous, answer: (previous.answer || '') + event.text }
+    : event.type === 'thinking'
+      ? { ...previous, thinking: (previous.thinking || '') + event.text }
+      : { ...previous, answer: (previous.answer || '') + event.text }
   return result
 }
 

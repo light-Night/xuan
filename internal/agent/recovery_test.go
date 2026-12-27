@@ -227,3 +227,29 @@ func TestFollowUpCarriesToolSummary(t *testing.T) {
 		t.Fatalf("follow-up request missing tool summary: %v", *bodies)
 	}
 }
+
+func TestThinkingAndFastMode(t *testing.T) {
+	c, d, task, bodies := scripted(t, nil, func(int) string {
+		return `{"done":true,"message":{"thinking":"先想一下","content":"快速回答"}}`
+	})
+	done := waitStatus(t, c, d, task.ID, "completed")
+	if done.Thinking != "先想一下" || done.Answer != "快速回答" {
+		t.Fatalf("thinking=%q answer=%q", done.Thinking, done.Answer)
+	}
+	fastTask, err := c.Start(t.Context(), d, Spec{
+		Prompt: "快答", LocalOnly: true, AutoRun: true, Fast: true,
+		Permissions: []string{"read"}, Roots: []string{"notes"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fastDone := waitStatus(t, c, d, fastTask.ID, "completed")
+	for _, step := range fastDone.Plan {
+		if step.ID == "retrieval" {
+			t.Fatalf("fast mode should skip retrieval step: %+v", fastDone.Plan)
+		}
+	}
+	if len(*bodies) < 2 || !strings.Contains((*bodies)[1], "Fast mode is enabled") {
+		t.Fatalf("fast mode notice missing: %v", *bodies)
+	}
+}

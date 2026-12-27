@@ -49,6 +49,7 @@ export type TaskSpec = {
   roots: string[]
   permissions: string[]
   useMemory: boolean
+  fast?: boolean
 }
 export type Task = TaskSpec & {
   id: string
@@ -59,6 +60,7 @@ export type Task = TaskSpec & {
   plan?: PlanStep[]
   status: Status
   reason: string
+  thinking?: string
   answer: string
   error: string
   createdAt: string
@@ -71,6 +73,7 @@ export type Snapshot = { tasks: Task[]; seq: number }
 export type StreamEvent = { seq: number; taskId: string } & (
   | { type: 'task'; task: Task }
   | { type: 'delta'; text: string }
+  | { type: 'thinking'; text: string }
   | { type: 'deleted' }
 )
 export type UsageSummary = {

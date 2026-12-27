@@ -81,6 +81,16 @@ func (o *output) text(s string) error {
 	return nil
 }
 
+func (o *output) thought(s string) error {
+	if s == "" {
+		return nil
+	}
+	if o.key != "" && strings.Contains(s, o.key) {
+		return ErrProtocol
+	}
+	return o.emit(Delta{Thought: s})
+}
+
 func (o *output) finish(ctx context.Context) error {
 	indices := slices.Sorted(maps.Keys(o.calls))
 	ids := make(map[string]bool)
@@ -150,8 +160,9 @@ func (o *output) ollama(data []byte) (bool, error) {
 		PromptEvalCount int    `json:"prompt_eval_count"`
 		EvalCount       int    `json:"eval_count"`
 		Message         struct {
-			Content string
-			Calls   []struct {
+			Content  string
+			Thinking string
+			Calls    []struct {
 				ID       string
 				Function struct {
 					Name      string
@@ -182,6 +193,9 @@ func (o *output) ollama(data []byte) (bool, error) {
 			return false, err
 		}
 	}
+	if err := o.thought(frame.Message.Thinking); err != nil {
+		return false, err
+	}
 	return frame.Done, o.text(frame.Message.Content)
 }
 
@@ -200,8 +214,10 @@ func (o *output) openAI(data []byte) (bool, error) {
 			Index        int
 			FinishReason string `json:"finish_reason"`
 			Delta        struct {
-				Content string
-				Calls   []struct {
+				Content          string
+				ReasoningContent string `json:"reasoning_content"`
+				Reasoning        string `json:"reasoning"`
+				Calls            []struct {
 					Index    int
 					ID       string
 					Function struct{ Name, Arguments string }
@@ -240,6 +256,12 @@ func (o *output) openAI(data []byte) (bool, error) {
 			call.Name += part.Function.Name
 			call.Arguments = append(call.Arguments, part.Function.Arguments...)
 		}
+		if err := o.thought(choice.Delta.ReasoningContent); err != nil {
+			return false, err
+		}
+		if err := o.thought(choice.Delta.Reasoning); err != nil {
+			return false, err
+		}
 		if err := o.text(choice.Delta.Content); err != nil {
 			return false, err
 		}
@@ -264,13 +286,13 @@ func (o *output) anthropic(data []byte) (bool, error) {
 			OutputTokens int `json:"output_tokens"`
 		} `json:"usage"`
 		Block struct {
-			Type, ID, Name, Text string
-			Input                json.RawMessage
+			Type, ID, Name, Text, Thinking string
+			Input                          json.RawMessage
 		} `json:"content_block"`
 		Delta struct {
-			Type, Text string
-			Partial    string `json:"partial_json"`
-			StopReason string `json:"stop_reason"`
+			Type, Text, Thinking string
+			Partial              string `json:"partial_json"`
+			StopReason           string `json:"stop_reason"`
 		}
 	}
 	if json.Unmarshal(data, &frame) != nil {
@@ -286,6 +308,8 @@ func (o *output) anthropic(data []byte) (bool, error) {
 		switch frame.Block.Type {
 		case "text":
 			return false, o.text(frame.Block.Text)
+		case "thinking":
+			return false, o.thought(frame.Block.Thinking)
 		case "tool_use":
 			return false, o.begin(frame.Index, ToolCall{
 				ID: frame.Block.ID, Name: frame.Block.Name, Arguments: frame.Block.Input,
@@ -295,6 +319,8 @@ func (o *output) anthropic(data []byte) (bool, error) {
 		switch frame.Delta.Type {
 		case "text_delta":
 			return false, o.text(frame.Delta.Text)
+		case "thinking_delta":
+			return false, o.thought(frame.Delta.Thinking)
 		case "input_json_delta":
 			call := o.calls[frame.Index]
 			if call == nil {
@@ -365,6 +391,9 @@ func (o *output) gemini(data []byte) (bool, error) {
 		}
 		for _, part := range candidate.Content.Parts {
 			if part.Thought {
+				if err := o.thought(part.Text); err != nil {
+					return false, err
+				}
 				continue
 			}
 			if err := o.text(part.Text); err != nil {
