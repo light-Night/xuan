@@ -66,6 +66,23 @@ func (p *policy) definitions(t store.Task) []providers.Tool {
 	if grants.Web {
 		add(tools.Web, "Fetch public page text", "url")
 	}
+	if grants.Browser {
+		schema, _ := json.Marshal(map[string]any{
+			"type":     "object",
+			"required": []string{"action"},
+			"properties": map[string]any{
+				"action":   map[string]any{"type": "string", "enum": []string{"open", "read", "click", "type", "press", "wait", "eval"}},
+				"url":      map[string]string{"type": "string"},
+				"selector": map[string]string{"type": "string"},
+				"value":    map[string]string{"type": "string"},
+			},
+		})
+		out = append(out, providers.Tool{
+			Name:        tools.Browser,
+			Description: "Control a headless browser for testing and data extraction. Actions: open(url), read(selector?), click(selector or text=...), type(selector, value), press(value, selector?), wait(selector? or value?), eval(value).",
+			Schema:      schema,
+		})
+	}
 	if grants.Search && p.SearchURL != "" {
 		add(tools.Search, "Search the web", "query")
 	}
@@ -102,6 +119,8 @@ func toolStepTitle(kind string) string {
 		return "联网搜索资料"
 	case tools.Web:
 		return "读取网页内容"
+	case tools.Browser:
+		return "操作浏览器"
 	case tools.CommandKind:
 		return "执行白名单命令"
 	case tools.MCP:
@@ -387,6 +406,7 @@ func (c *Controller) consent(j *job, t *store.Task, req *providers.Request) (pro
 }
 
 func (c *Controller) execute(j *job, t *store.Task) error {
+	defer j.policy.engine.CloseTask(t.ID)
 	if _, err := c.Check(j.ctx, j.device); err != nil {
 		return ErrDenied
 	}

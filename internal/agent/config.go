@@ -57,7 +57,7 @@ func compile(c Config, dataDir string) (*policy, error) {
 		return nil, err
 	}
 	conf := tools.Config{
-		Allow:           tools.Permissions{Read: true, Write: true, Search: c.SearchURL != "", Web: true, Command: true, MCP: true},
+		Allow:           tools.Permissions{Read: true, Write: true, Search: c.SearchURL != "", Web: true, Browser: true, Command: true, MCP: true},
 		PreapproveReads: true, SearchURL: c.SearchURL, Roots: map[string]string{}, Writable: map[string]bool{},
 		Commands: map[string]tools.Command{}, Servers: map[string]tools.Server{},
 	}

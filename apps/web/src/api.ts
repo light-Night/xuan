@@ -125,7 +125,7 @@ export const statuses: Record<Status, string> = {
 export const grants: Record<string, string> = {
   chat: '对话', read: '读取文件', write: '写入文件', network: '网络访问',
   command: '白名单命令', mcp: 'MCP 工具', cloud: '云端模型', memory: '长期记忆',
-  web: '读取网页', search: '联网搜索',
+  web: '读取网页', search: '联网搜索', browser: '操作浏览器',
 }
 
 const errorLabels = new Map([
