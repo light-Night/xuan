@@ -53,8 +53,10 @@ func (p *policy) definitions(t store.Task) []providers.Tool {
 		}
 		if t.Project != nil && slices.Contains(writable, t.Project.Root) {
 			add(tools.Write, "Write complete text after confirmation. Use a project-relative file path inside an existing directory.", "path", "content")
+			add(tools.Edit, "Replace one exact text snippet in an existing file after confirmation. Prefer edit over write for partial changes.", "path", "old_text", "new_text")
 		} else if t.Project == nil && len(writable) > 0 {
 			add(tools.Write, "Write complete text after confirmation. Relative path. Allowed root IDs: "+strings.Join(writable, ", "), "root", "path", "content")
+			add(tools.Edit, "Replace one exact text snippet in an existing file after confirmation. Prefer edit over write for partial changes. Allowed root IDs: "+strings.Join(writable, ", "), "root", "path", "old_text", "new_text")
 		}
 	}
 	if t.LocalOnly {
@@ -93,6 +95,8 @@ func toolStepTitle(kind string) string {
 		return "读取文件内容"
 	case tools.Write:
 		return "写入文件"
+	case tools.Edit:
+		return "局部修改文件"
 	case tools.Search:
 		return "联网搜索资料"
 	case tools.Web:
@@ -104,6 +108,23 @@ func toolStepTitle(kind string) string {
 	default:
 		return "调用工具"
 	}
+}
+
+func historyAnswer(prev store.Task) string {
+	var tools []string
+	for _, step := range prev.Plan {
+		if !strings.HasPrefix(step.ID, "tool-") || step.Status != "completed" {
+			continue
+		}
+		tools = append(tools, step.Title)
+		if len(tools) >= 8 {
+			break
+		}
+	}
+	if len(tools) == 0 {
+		return prev.Answer
+	}
+	return "[已执行工具：" + strings.Join(tools, "、") + "]\n" + prev.Answer
 }
 
 func (c *Controller) prepare(j *job, t *store.Task) (providers.Request, error) {
@@ -131,13 +152,13 @@ func (c *Controller) prepare(j *job, t *store.Task) (providers.Request, error) {
 		req.Scope = append(req.Scope, "历史对话")
 	}
 	for _, prev := range slices.Backward(history) {
-		req.Messages = append(req.Messages, providers.Message{Role: "user", Content: prev.Prompt}, providers.Message{Role: "assistant", Content: prev.Answer})
+		req.Messages = append(req.Messages, providers.Message{Role: "user", Content: prev.Prompt}, providers.Message{Role: "assistant", Content: historyAnswer(prev)})
 	}
 	var prompt strings.Builder
 	prompt.WriteString(t.Prompt + "\n\n执行计划：\n" + strings.Join(t.Steps, "\n"))
 	if t.UseMemory {
 		setPlanStep(t, "memory", "running", "")
-		memories, err := c.Knowledge.ListMemories(j.ctx)
+		memories, err := c.Knowledge.RelevantMemories(j.ctx, t.Prompt, 8)
 		if err != nil {
 			return req, err
 		}
@@ -465,7 +486,7 @@ func (c *Controller) tool(j *job, t *store.Task, call providers.ToolCall, stepID
 	}
 	op.Kind = call.Name
 	insertPlanStepBeforeAnswer(t, store.PlanStep{ID: stepID, Title: toolStepTitle(op.Kind), Status: "running"})
-	if j.workdir != nil && (op.Kind == tools.Read || op.Kind == tools.List || op.Kind == tools.Write || op.Kind == tools.Find) {
+	if j.workdir != nil && (op.Kind == tools.Read || op.Kind == tools.List || op.Kind == tools.Write || op.Kind == tools.Edit || op.Kind == tools.Find) {
 		// Accept legacy calls only for the exact bound ID. Never map a
 		// different explicit root to this project or use it as a fallback.
 		if op.Root != "" && op.Root != j.workdir.Root {

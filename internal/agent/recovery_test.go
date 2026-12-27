@@ -206,3 +206,24 @@ func TestRecoveryOnlyCoversHarmlessFailures(t *testing.T) {
 		}
 	}
 }
+
+func TestFollowUpCarriesToolSummary(t *testing.T) {
+	c, d, first, bodies := scripted(t, nil, func(n int) string {
+		if n == 1 {
+			return toolFrame(`read {"root":"notes","path":"ok.md"}`)
+		}
+		return answerFrame
+	})
+	waitStatus(t, c, d, first.ID, "completed")
+	second, err := c.Start(t.Context(), d, Spec{
+		ParentID: first.ID, Prompt: "继续", LocalOnly: true, AutoRun: true,
+		Permissions: []string{"read", "write"}, Roots: []string{"notes"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitStatus(t, c, d, second.ID, "completed")
+	if len(*bodies) < 3 || !strings.Contains((*bodies)[2], "已执行工具：读取文件内容") {
+		t.Fatalf("follow-up request missing tool summary: %v", *bodies)
+	}
+}

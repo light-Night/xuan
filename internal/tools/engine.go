@@ -103,7 +103,7 @@ func (p Permissions) allows(c Call) bool {
 	switch c.Kind {
 	case Read, List, Find:
 		return p.Read && contains(p.Roots, c.Root)
-	case Write:
+	case Write, Edit:
 		return p.Write && contains(p.Roots, c.Root)
 	case Web:
 		return p.Web
@@ -201,7 +201,7 @@ func (e *Engine) Execute(ctx context.Context, s Scope, c Call, onApproval func(A
 		}
 	}
 	if !e.cfg.Allow.allows(c) || !s.Device.allows(c) || !s.Task.allows(c) ||
-		(s.LocalOnly && c.Kind != Read && c.Kind != List && c.Kind != Find && c.Kind != Write) {
+		(s.LocalOnly && c.Kind != Read && c.Kind != List && c.Kind != Find && c.Kind != Write && c.Kind != Edit) {
 		return Result{}, ErrDenied
 	}
 	a := Approval{Call: c.clone(), Kind: c.Kind, DeviceID: s.DeviceID, TaskID: s.TaskID}
@@ -219,8 +219,8 @@ func (e *Engine) Execute(ctx context.Context, s Scope, c Call, onApproval func(A
 			}
 			a.Target, a.Detail = query, query
 		}
-	case Read, Write:
-		if e.roots[c.Root] == nil || s.Task.Roots == nil || c.Kind == Write && !e.cfg.Writable[c.Root] {
+	case Read, Write, Edit:
+		if e.roots[c.Root] == nil || s.Task.Roots == nil || (c.Kind == Write || c.Kind == Edit) && !e.cfg.Writable[c.Root] {
 			return Result{}, ErrDenied
 		}
 		a.Target = c.Root + "/" + c.Path
@@ -230,6 +230,13 @@ func (e *Engine) Execute(ctx context.Context, s Scope, c Call, onApproval func(A
 		if c.Kind == Write {
 			var err error
 			before, a.Diff, err = e.preview(s, c)
+			if err != nil {
+				return Result{}, err
+			}
+			a.Detail = a.Diff
+		} else if c.Kind == Edit {
+			var err error
+			before, a.Diff, c.Content, err = e.previewEdit(s, c)
 			if err != nil {
 				return Result{}, err
 			}
@@ -297,7 +304,7 @@ func (e *Engine) Execute(ctx context.Context, s Scope, c Call, onApproval func(A
 		return e.listProject(run, s, c.Path)
 	case Find:
 		return e.findProject(run, s, c.Query)
-	case Read, Write:
+	case Read, Write, Edit:
 		return e.file(run, s, c, before)
 	case Web, Search:
 		return e.fetch(run, s, c)

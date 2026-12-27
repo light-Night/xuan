@@ -332,3 +332,33 @@ func TestStaleMatchesDoNotHideLaterPages(t *testing.T) {
 		t.Fatalf("expected valid result after stale matches: %+v %v", got, err)
 	}
 }
+
+func TestRelevantMemories(t *testing.T) {
+	s := newStore(t)
+	for _, text := range []string{
+		"用户偏好使用 Go 语言编写后端服务",
+		"早餐喜欢喝美式咖啡",
+		"项目部署在 macOS Apple Silicon 上",
+		"每周五下午开周会",
+		"笔记保存在 Obsidian 目录",
+		"喜欢简洁的中文回复",
+		"周末去西湖散步",
+		"默认使用深色主题",
+		"数据库连接使用 SQLite FTS5",
+	} {
+		if _, err := s.CreateMemory(t.Context(), text); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := s.RelevantMemories(t.Context(), "帮我优化 Go 和 SQLite 性能", 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 {
+		t.Fatalf("got %d memories, want 2: %+v", len(got), got)
+	}
+	all, err := s.RelevantMemories(t.Context(), "无关问题", 10)
+	if err != nil || len(all) != 9 {
+		t.Fatalf("small set should return all 9, got %d err=%v", len(all), err)
+	}
+}
