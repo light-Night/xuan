@@ -3,7 +3,7 @@ import Markdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import {
   AlertTriangle, Check, ChevronDown, Circle, FileClock, FolderOpen, ListChecks, LoaderCircle,
-  Play, Plus, ShieldAlert, Square, Trash2, X,
+  Minimize2, Play, Plus, ShieldAlert, Square, Trash2, X,
 } from 'lucide-react'
 import {
   describeError, errorText, formatCompactTokens, formatTime, grants, projectPath,
@@ -16,6 +16,7 @@ import type { PageProps } from './Workspace'
 
 const eventLabels: Record<string, string> = {
   ...statuses, retrieval: '知识检索', tool: '工具调用', result: '工具结果', tool_error: '工具返回错误',
+  condense: '整理对话要点', condensed: '要点已整理',
   approved: '已批准', denied: '已拒绝',
 }
 
@@ -140,10 +141,10 @@ type Props = PageProps & {
   created: (task: Task) => void
   open: (task?: Task) => void
   onDelete?: (ids: string[]) => void
-  onNewInProject?: (project: Project) => void
+  onNewChat?: (project?: Project, carry?: Task) => void
 }
 
-export function Conversation({ task, tasks, api, session, ready, created, open, onDelete, onNewInProject }: Props) {
+export function Conversation({ task, tasks, api, session, ready, created, open, onDelete, onNewChat }: Props) {
   const [auditTask, setAuditTask] = useState<Task | null>(null)
   const [confirmDelete, setConfirmDelete] = useState(false)
   const [busy, setBusy] = useState(false)
@@ -161,6 +162,10 @@ export function Conversation({ task, tasks, api, session, ready, created, open, 
 
   const latest = thread.latest
   const { status, approval } = latest
+  // A failed attempt to compress must not end the conversation.
+  const parent = status === 'completed' ? latest
+    : latest.compact && ['failed', 'stopped', 'interrupted'].includes(status)
+      ? thread.turns.find(t => t.id === latest.parentId && t.status === 'completed') : undefined
   const planned = status === 'planned'
   const active = planned || status === 'running' || status === 'waiting'
   const owner = latest.deviceId === session.device.id
@@ -203,12 +208,29 @@ export function Conversation({ task, tasks, api, session, ready, created, open, 
     }
   }
 
-  function startNewChat() {
-    if (thread.project && onNewInProject) onNewInProject(thread.project)
+  function startNewChat(carry?: Task) {
+    if (onNewChat) onNewChat(thread.project, carry)
     else open()
   }
 
+  async function compress() {
+    setBusy(true)
+    setError('')
+    try {
+      created(await api<Task>('tasks', 'POST', {
+        prompt: '压缩上下文', parentId: latest.id, compact: true, autoRun: true, model: latest.model,
+        localOnly: latest.localOnly, permissions: latest.permissions, useMemory: latest.useMemory,
+        roots: latest.roots.filter(id => session.roots.some(r => r.id === id)),
+      }))
+    } catch (e) {
+      setError(errorText(e))
+    } finally {
+      setBusy(false)
+    }
+  }
+
   const disabled = busy || !ready
+  const compressible = status === 'completed' && !latest.compact && ctx.completedTurns > 0
   return <>
     <div className="controls">
       <span className={`status ${status}`} data-testid="task-state" data-status={status}>
@@ -219,6 +241,8 @@ export function Conversation({ task, tasks, api, session, ready, created, open, 
         上下文 {formatCompactTokens(ctx.usedTokens)}/{formatCompactTokens(ctx.limitTokens)} · {ctx.completedTurns}/{ctx.maxTurns} 轮
       </span>
       <span className="spacer" />
+      {compressible && <button className="text-btn" data-testid="compress" disabled={disabled}
+        title="把此前对话整理成要点，后续提问只带要点" onClick={compress}><Minimize2 />压缩上下文</button>}
       <button className="text-btn" data-testid="audit" onClick={() => setAuditTask(latest)}><FileClock />审计记录</button>
       {onDelete && <button className="text-btn delete-action" data-testid="delete-thread"
         disabled={thread.active || busy || deleting}
@@ -277,6 +301,10 @@ export function Conversation({ task, tasks, api, session, ready, created, open, 
               <summary>引用来源 · {turn.citations.length} 条<ChevronDown /></summary>
               <Citations items={turn.citations} session={session} />
             </details>}
+            {turn.summary && !turn.compact && <details className="thinking-box" data-testid="carried-notes">
+              <summary>{turn.carryFrom ? '已带入上一段对话的要点' : '此前对话已压缩为要点'}<ChevronDown /></summary>
+              <div className="thinking-body">{turn.summary}</div>
+            </details>}
             {turn.thinking && <details className="thinking-box" open={turn.status === 'running' && !turn.answer} data-testid={isLatest ? 'thinking' : undefined}>
               <summary>思考过程<ChevronDown /></summary>
               <div className="thinking-body">{turn.thinking}</div>
@@ -310,14 +338,17 @@ export function Conversation({ task, tasks, api, session, ready, created, open, 
         {ctx.level !== 'ok' && <div className={`context-banner ctx-${ctx.level}`} data-testid="context-banner">
           <AlertTriangle />
           <span>{ctx.reason}</span>
-          <button className={ctx.level === 'full' ? 'primary' : 'secondary'} data-testid="new-project-chat" onClick={startNewChat}>
-            <Plus />{thread.project ? '在项目下发起新对话' : '发起新对话'}
+          {compressible && <button className={ctx.level === 'full' ? 'primary' : 'secondary'} disabled={disabled} onClick={compress}>
+            <Minimize2 />压缩并继续
+          </button>}
+          <button className="secondary" data-testid="new-project-chat" disabled={active} onClick={() => startNewChat(latest)}>
+            <Plus />{thread.project ? '带上要点，在项目下新建对话' : '带上要点，新建对话'}
           </button>
         </div>}
         {['stopped', 'interrupted', 'failed'].includes(status) && <>
           <p className="hint">未自动重试。已发生的外部操作无法回滚，请核对执行记录和实际结果。</p>
           <div className="row">
-            {thread.project && onNewInProject && <button className="primary" onClick={startNewChat}>
+            {thread.project && onNewChat && <button className="primary" onClick={() => startNewChat()}>
               <Plus />在项目下发起新对话
             </button>}
             <button className="secondary" onClick={() => open()}>返回新会话</button>
@@ -325,8 +356,8 @@ export function Conversation({ task, tasks, api, session, ready, created, open, 
         </>}
       </div>
     </div>
-    {status === 'completed' && ctx.level !== 'full' &&
-      <Composer key={latest.id} api={api} session={session} parent={latest} ready={ready} created={created} />}
+    {parent && ctx.level !== 'full' &&
+      <Composer key={parent.id} api={api} session={session} parent={parent} ready={ready} created={created} />}
     {auditTask && <Modal title="审计记录" close={() => setAuditTask(null)}><AuditLog api={api} task={auditTask} /></Modal>}
     {confirmDelete && <Modal title="删除对话" close={() => !deleting && setConfirmDelete(false)}>
       <div className="stack">

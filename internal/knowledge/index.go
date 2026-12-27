@@ -191,7 +191,18 @@ func (s *Store) replace(ctx context.Context, id, dir string, docs []document) er
 	defer insert.Close()
 	count := 0
 	for _, doc := range docs {
+		named := false
 		for paragraph, text := range chunks(doc.text) {
+			if !named {
+				// A separate entry lets the file and folder names match without
+				// ranking every paragraph of the file. It cites the opening text.
+				named = true
+				count++
+				name := strings.TrimSuffix(doc.path, filepath.Ext(doc.path))
+				if _, err := insert.ExecContext(ctx, tokenize(name), id, dir, doc.path, paragraph, text, doc.digest[:]); err != nil {
+					return err
+				}
+			}
 			count++
 			if count > maxChunks {
 				return errors.New("too many knowledge chunks")

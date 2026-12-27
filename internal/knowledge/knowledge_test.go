@@ -389,3 +389,27 @@ func TestNestedMarkdownAndFuzzySearch(t *testing.T) {
 		t.Fatalf("Search = %+v, %v", got, err)
 	}
 }
+
+func TestFileAndFolderNamesAreSearchable(t *testing.T) {
+	s, dir := newStore(t), t.TempDir()
+	grants := map[string]string{"notes": dir}
+	write(t, dir, "03_Resources/技术/git/git常用命令.md", "# 提交与回退\n\n撤销最近一次提交")
+	write(t, dir, "03_Resources/技术/Docker/部署.md", "# 容器")
+	if _, err := s.Index(t.Context(), "notes", dir); err != nil {
+		t.Fatal(err)
+	}
+	for q, want := range map[string]string{
+		"git": "03_Resources/技术/git/git常用命令.md", "常用命令": "03_Resources/技术/git/git常用命令.md",
+		"docker": "03_Resources/技术/Docker/部署.md",
+	} {
+		if got := search(t, s, q, grants); len(got) != 1 || got[0].Path != want || got[0].Paragraph != 1 {
+			t.Errorf("%q: %+v", q, got)
+		}
+	}
+	if got := search(t, s, "技术", grants); len(got) != 2 {
+		t.Errorf("folder: %+v", got)
+	}
+	if got := search(t, s, "md", grants); len(got) != 0 {
+		t.Errorf("extension matched: %+v", got)
+	}
+}

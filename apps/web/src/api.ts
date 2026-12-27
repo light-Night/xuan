@@ -50,6 +50,8 @@ export type TaskSpec = {
   permissions: string[]
   useMemory: boolean
   fast?: boolean
+  compact?: boolean
+  carryFrom?: string
 }
 export type Task = TaskSpec & {
   id: string
@@ -61,6 +63,7 @@ export type Task = TaskSpec & {
   status: Status
   reason: string
   thinking?: string
+  summary?: string
   answer: string
   error: string
   createdAt: string

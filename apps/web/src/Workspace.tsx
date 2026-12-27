@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   BookOpen, Brain, ChevronDown, ChevronRight, ChevronUp, Ellipsis, FolderOpen, Folders,
   History, LoaderCircle, LogOut, Menu, MessageSquare, MonitorSmartphone, PanelLeft, Plus,
@@ -16,7 +16,7 @@ import { Composer } from './Composer'
 import { ConversationManager } from './ConversationManager'
 import { FolderManager } from './FolderManager'
 import { ModelSettings } from './ModelSettings'
-import { buildThreads, getProjectNewChatState, type Thread } from './threads'
+import { buildThreads, getContextStatus, getProjectNewChatState, type Thread } from './threads'
 
 type Panel = 'memory' | 'knowledge' | 'device' | 'settings' | 'manage' | 'skills'
 export type PageProps = { api: Client; session: Session }
@@ -60,10 +60,12 @@ export function Workspace({ session, refresh, unpair }: {
   const [compact, setCompact] = useState(false)
   const [draft, setDraft] = useState(0)
   const [draftProject, setDraftProject] = useState<Project>()
+  const [draftCarry, setDraftCarry] = useState<Task>()
   const [deleteTarget, setDeleteTarget] = useState<Thread>()
   const [deleting, setDeleting] = useState(false)
   const [deleteError, setDeleteError] = useState('')
   const [hash, setHash] = useState(location.hash)
+  const applied = useRef(location.hash)
 
   const threads = useMemo(() => buildThreads(tasks), [tasks])
   const current = tasks.find(t => hash === `#task=${encodeURIComponent(t.id)}`)
@@ -90,7 +92,14 @@ export function Workspace({ session, refresh, unpair }: {
   }, [loadProjects, session.roots])
 
   useEffect(() => {
-    const change = () => { setHash(location.hash); dismiss() }
+    // The event for our own navigation arrives late; by then the user may have
+    // opened another panel, which must stay open.
+    const change = () => {
+      if (location.hash === applied.current) return
+      applied.current = location.hash
+      setHash(location.hash)
+      dismiss()
+    }
     const settings = () => setPanel('settings')
     const projectsChanged = () => loadProjects()
     window.addEventListener('hashchange', change)
@@ -122,25 +131,33 @@ export function Workspace({ session, refresh, unpair }: {
 
   const ordinaryThreads = useMemo(() => threads.filter(t => !t.project), [threads])
 
-  function open(task?: Task) {
-    location.hash = task ? `task=${encodeURIComponent(task.id)}` : ''
+  function navigate(next: string) {
+    location.hash = next
+    applied.current = location.hash
+    setHash(location.hash)
     dismiss()
+  }
+
+  function open(task?: Task) {
+    navigate(task ? `task=${encodeURIComponent(task.id)}` : '')
     if (!task) {
       setDraftProject(undefined)
+      setDraftCarry(undefined)
       setDraft(n => n + 1)
     }
   }
 
-  function startProjectChat(project: Project) {
-    location.hash = ''
-    dismiss()
+  function startChat(project?: Project, carry?: Task) {
+    navigate('')
     setDraftProject(project)
+    setDraftCarry(carry)
     setDraft(n => n + 1)
   }
 
   function created(task: Task) {
     addTask(task)
     setDraftProject(undefined)
+    setDraftCarry(undefined)
     open(task)
   }
 
@@ -216,7 +233,7 @@ export function Workspace({ session, refresh, unpair }: {
             <div className="project-group-head">
               <button className="project-toggle" aria-expanded={!isCollapsed}
                 onClick={() => {
-                  if (!pThreads.length) startProjectChat(project)
+                  if (!pThreads.length) startChat(project)
                   else toggleProject(project.id)
                 }}>
                 {isCollapsed ? <ChevronRight className="caret" /> : <ChevronDown className="caret" />}
@@ -228,7 +245,13 @@ export function Workspace({ session, refresh, unpair }: {
                 aria-label={`在项目「${project.name}」下发起新对话`}
                 title={newChat.allowed ? `在项目「${project.name}」下发起新对话` : newChat.reason}
                 disabled={!newChat.allowed}
-                onClick={() => startProjectChat(project)}>
+                onClick={() => {
+                  // Leaving a conversation that ran out of context takes its notes along.
+                  const from = newChat.activeThread
+                  const carry = from && !from.active && from.latest.status !== 'planned' &&
+                    getContextStatus(from, session).level !== 'ok'
+                  startChat(project, carry ? from.latest : undefined)
+                }}>
                 <Plus />
               </button>
             </div>
@@ -277,11 +300,11 @@ export function Workspace({ session, refresh, unpair }: {
       </header>
       {current && currentThread ? <Conversation key={currentThread.id} api={api} session={session} task={current}
         tasks={tasks} ready={ready} created={created} open={open}
-        onDelete={removeTasks} onNewInProject={startProjectChat} />
+        onDelete={removeTasks} onNewChat={startChat} />
         : hash.startsWith('#task=') ? <div className="center">{ready ? '找不到此会话' : '正在同步会话…'}
           <button className="secondary" onClick={() => open()}>新会话</button></div>
         : <Composer key={`${draft}-${draftProject?.id ?? ''}`} api={api} session={session} ready={ready}
-          created={created} initialProject={draftProject} threads={threads} open={open} />}
+          created={created} initialProject={draftProject} initialCarry={draftCarry} threads={threads} open={open} />}
     </main>
     </FolderManager>
     {panel && <Modal title={{ memory: '长期记忆', knowledge: '知识库', device: '设备与权限', settings: '设置', manage: '管理对话', skills: '技能' }[panel]} close={dismiss}>
