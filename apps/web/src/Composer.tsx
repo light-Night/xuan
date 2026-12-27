@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
 import {
-  ArrowUp, ChevronDown, FilePenLine, Folder, Lightbulb, ListChecks, LoaderCircle,
-  LockKeyhole, MessageSquare, Orbit, ShieldCheck, SlidersHorizontal, Sparkles, X,
+  ArrowUp, ChevronDown, FilePenLine, Folder, History, Lightbulb, ListChecks, LoaderCircle,
+  LockKeyhole, MessageSquare, Orbit, ShieldCheck, SlidersHorizontal, Sparkles, X, Zap,
 } from 'lucide-react'
 import { errorText, grants, projectPath, type Project, type Skill, type Task } from './api'
 import { Projects } from './Projects'
@@ -39,25 +39,30 @@ type Props = PageProps & {
   created: (task: Task) => void
   parent?: Task
   initialProject?: Project
+  initialCarry?: Task
   threads?: Thread[]
   open?: (task?: Task) => void
 }
 
-export function Composer({ api, session, parent, initialProject, threads, open, ready, created }: Props) {
+export function Composer({ api, session, parent, initialProject, initialCarry, threads, open, ready, created }: Props) {
   const textarea = useRef<HTMLTextAreaElement>(null)
   const can = (name: string) => session.device.permissions.includes(name)
+  const [carry, setCarry] = useState(initialCarry)
+  // Both a follow-up and a carried conversation keep the grants of their source.
+  const base = parent ?? carry
   const [prompt, setPrompt] = useState('')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const [showScope, setShowScope] = useState(false)
-  const [localOnly, setLocal] = useState(parent?.localOnly ?? true)
+  const [localOnly, setLocal] = useState(base?.localOnly ?? true)
   const [permissions, setPermissions] = useState<string[]>(() =>
-    parent?.permissions ?? (initialProject ? projectDefaultPermissions(session, initialProject, true) : []),
+    base?.permissions ?? (initialProject ? projectDefaultPermissions(session, initialProject, true) : []),
   )
-  const [roots, setRoots] = useState<string[]>(parent?.roots ?? (initialProject ? [initialProject.root] : []))
-  const [project, setProject] = useState(parent?.project ?? initialProject)
-  const [useMemory, setMemory] = useState(() => parent?.useMemory ?? (Boolean(initialProject) && can('memory')))
-  const [selected, setSelected] = useState(parent?.model ?? '')
+  const [roots, setRoots] = useState<string[]>(base?.roots ?? (initialProject ? [initialProject.root] : []))
+  const [project, setProject] = useState(base?.project ?? initialProject)
+  const [useMemory, setMemory] = useState(() => base?.useMemory ?? (Boolean(initialProject) && can('memory')))
+  const [fast, setFast] = useState(() => Boolean(base?.fast))
+  const [selected, setSelected] = useState(base?.model ?? '')
   const [skill, setSkill] = useState<Skill>()
   const [skills, setSkills] = useState<Skill[]>([])
   const [slashIndex, setSlashIndex] = useState(0)
@@ -71,7 +76,7 @@ export function Composer({ api, session, parent, initialProject, threads, open, 
     })()
     return () => { closed = true }
   }, [api])
-  const fixed = (name: string) => parent?.permissions?.includes(name) || (!!project && name === 'read')
+  const fixed = (name: string) => base?.permissions?.includes(name) || (!!project && name === 'read')
   const models = session.models.filter(m => m.local || can('cloud'))
   const available = models.filter(m => !localOnly || m.local)
   const model = available.find(m => m.id === selected) ?? available[0]
@@ -81,7 +86,7 @@ export function Composer({ api, session, parent, initialProject, threads, open, 
   const projectThreads = !parent && project && threads
     ? threads.filter(t => t.project?.id === project.id)
     : []
-  const projectChatState = !parent && project && threads
+  const projectChatState = !base && project && threads
     ? getProjectNewChatState(projectThreads, session)
     : undefined
   const blockedByExisting = Boolean(projectChatState && !projectChatState.allowed)
@@ -106,6 +111,7 @@ export function Composer({ api, session, parent, initialProject, threads, open, 
   }
 
   function chooseProject(next?: Project) {
+    setCarry(undefined)
     setProject(next)
     setRoots(next ? [next.root] : [])
     if (next) {
@@ -128,6 +134,8 @@ export function Composer({ api, session, parent, initialProject, threads, open, 
       const task = await api<Task>('tasks', 'POST', {
         prompt: prompt.trim(), parentId: parent?.id || '', model: model.id, localOnly,
         permissions, roots: activeRoots, useMemory, autoRun: true,
+        ...(fast && { fast: true }),
+        ...(carry && { carryFrom: carry.id }),
         ...(skill && { skillId: skill.id }),
         ...(project && { projectId: project.id }),
       })
@@ -191,6 +199,10 @@ export function Composer({ api, session, parent, initialProject, threads, open, 
               e.currentTarget.form?.requestSubmit()
             }
           }} />
+        {carry && <div className="skill-chip" data-testid="carry-chip" title="发送后会先整理上一段对话的要点，再回答问题">
+          <History /><span className="truncate">带入上一段对话的要点：{carry.prompt}</span>
+          <button type="button" aria-label="不带入上一段对话" onClick={() => setCarry(undefined)}><X /></button>
+        </div>}
         {skill && <div className="skill-chip" data-testid="skill-chip">
           <Sparkles /><span className="truncate">{skill.name}</span>
           <button type="button" aria-label="移除技能" onClick={() => setSkill(undefined)}><X /></button>
@@ -212,6 +224,11 @@ export function Composer({ api, session, parent, initialProject, threads, open, 
           </label>
           <button type="button" className="tool" data-testid="scope" onClick={() => setShowScope(true)}>
             <SlidersHorizontal />任务范围{count > 0 && <b>{count}</b>}
+          </button>
+          <button type="button" className={`tool${fast ? ' active' : ''}`} data-testid="fast-mode"
+            aria-pressed={fast} title="跳过自动检索，直接快速作答"
+            onClick={() => setFast(v => !v)}>
+            <Zap />快速
           </button>
           <span className="spacer" />
           <button type="button" aria-label={localOnly ? '仅本地模式' : '允许外部访问'} className="privacy"
@@ -241,7 +258,7 @@ export function Composer({ api, session, parent, initialProject, threads, open, 
             onChange={toggleLocal} disabled={external.some(fixed)} />
         </label>
         <p className="hint">仅本地模式禁用云端模型、网络、命令和 MCP。关闭后可在输入框下方选择已授权的云端模型。</p>
-        {parent && <p className="hint">追问会沿用上文的必要权限。如需缩小范围，请新建会话。</p>}
+        {base && <p className="hint">{parent ? '追问' : '带入要点的对话'}会沿用上文的必要权限。如需缩小范围，请新建会话。</p>}
         <h3>本次授权</h3>
         <div className="checks">
           {['read', 'write', 'network', 'command', 'mcp'].map(p =>
@@ -253,7 +270,7 @@ export function Composer({ api, session, parent, initialProject, threads, open, 
               {grants[p]}
             </label>)}
           <label><input type="checkbox" data-testid="use-memory" checked={useMemory}
-            disabled={!can('memory') || parent?.useMemory} onChange={() => setMemory(!useMemory)} />使用记忆</label>
+            disabled={!can('memory') || base?.useMemory} onChange={() => setMemory(!useMemory)} />使用记忆</label>
         </div>
         {files && <>
           <h3><Folder />{project ? '项目文件夹' : '选择目录'}</h3>

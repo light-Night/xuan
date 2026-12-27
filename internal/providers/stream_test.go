@@ -125,7 +125,7 @@ data: {"content":{"parts":[{"text":"好"},{"thoughtSignature":"opaque","function
 			err = r.Stream(t.Context(), req, func(d Delta) error {
 				if d.ToolCall != nil {
 					calls = append(calls, *d.ToolCall)
-				} else {
+				} else if d.Text != "" {
 					deltas = append(deltas, d.Text)
 				}
 				return nil
@@ -361,6 +361,38 @@ func TestIdleLimitAllowsSlowStreamsButNotSilence(t *testing.T) {
 			r.idle = idle
 			if err := r.Stream(t.Context(), chat(), ignore); !errors.Is(err, tc.want) {
 				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestThinkingEmittedAcrossProviders(t *testing.T) {
+	cases := []struct {
+		name string
+		kind Kind
+		body string
+		want string
+	}{
+		{"ollama", Ollama, `{"message":{"thinking":"step 1","content":"ans"},"done":true}` + "\n", "step 1"},
+		{"openai", OpenAI, "data: " + `{"choices":[{"index":0,"delta":{"reasoning_content":"step 2","content":"ans"},"finish_reason":"stop"}]}` + "\n\ndata: [DONE]\n\n", "step 2"},
+		{"anthropic", Anthropic, "data: " + `{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"step 3"}}` + "\n\ndata: " + `{"type":"message_stop"}` + "\n\n", "step 3"},
+		{"gemini", Gemini, "data: " + `{"candidates":[{"index":0,"finishReason":"STOP","content":{"parts":[{"text":"step 4","thought":true},{"text":"ans"}]}}]}` + "\n\n", "step 4"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r := mockRouter(t, tc.kind, func(w http.ResponseWriter, req *http.Request) {
+				io.Copy(io.Discard, req.Body)
+				io.WriteString(w, tc.body)
+			})
+			var got string
+			if err := r.Stream(t.Context(), chat(), func(d Delta) error {
+				got += d.Thought
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if got != tc.want {
+				t.Fatalf("got %q, want %q", got, tc.want)
 			}
 		})
 	}

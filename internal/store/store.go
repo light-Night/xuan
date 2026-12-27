@@ -42,28 +42,36 @@ type Skill struct {
 }
 
 type Task struct {
-	ID          string      `json:"id"`
-	DeviceID    string      `json:"deviceId"`
-	ParentID    string      `json:"parentId"`
-	Project     *Project    `json:"project,omitempty"`
-	Prompt      string      `json:"prompt"`
-	Model       string      `json:"model"`
-	LocalOnly   bool        `json:"localOnly"`
-	Permissions []string    `json:"permissions"`
-	Roots       []string    `json:"roots"`
-	UseMemory   bool        `json:"useMemory"`
-	Skill       *Skill      `json:"skill,omitempty"`
-	Steps       []string    `json:"steps"`
-	Plan        []PlanStep  `json:"plan,omitempty"`
-	Status      string      `json:"status"`
-	Reason      string      `json:"reason"`
-	Answer      string      `json:"answer"`
-	Error       string      `json:"error"`
-	CreatedAt   time.Time   `json:"createdAt"`
-	UpdatedAt   time.Time   `json:"updatedAt"`
-	Citations   []Citation  `json:"citations"`
-	Approval    *Approval   `json:"approval"`
-	Usage       *TokenUsage `json:"usage,omitempty"`
+	ID          string   `json:"id"`
+	DeviceID    string   `json:"deviceId"`
+	ParentID    string   `json:"parentId"`
+	Project     *Project `json:"project,omitempty"`
+	Prompt      string   `json:"prompt"`
+	Model       string   `json:"model"`
+	LocalOnly   bool     `json:"localOnly"`
+	Permissions []string `json:"permissions"`
+	Roots       []string `json:"roots"`
+	UseMemory   bool     `json:"useMemory"`
+	Fast        bool     `json:"fast,omitempty"`
+	// Compact marks a turn that only condenses the conversation before it.
+	Compact bool `json:"compact,omitempty"`
+	// CarryFrom names the last turn of another conversation to take notes from.
+	CarryFrom string `json:"carryFrom,omitempty"`
+	// Summary replaces every turn before this one in later requests.
+	Summary   string      `json:"summary,omitempty"`
+	Skill     *Skill      `json:"skill,omitempty"`
+	Steps     []string    `json:"steps"`
+	Plan      []PlanStep  `json:"plan,omitempty"`
+	Status    string      `json:"status"`
+	Reason    string      `json:"reason"`
+	Thinking  string      `json:"thinking,omitempty"`
+	Answer    string      `json:"answer"`
+	Error     string      `json:"error"`
+	CreatedAt time.Time   `json:"createdAt"`
+	UpdatedAt time.Time   `json:"updatedAt"`
+	Citations []Citation  `json:"citations"`
+	Approval  *Approval   `json:"approval"`
+	Usage     *TokenUsage `json:"usage,omitempty"`
 }
 
 type Citation struct {
@@ -333,6 +341,11 @@ func (s *Store) Save(t *Task, kind, summary string) error {
 func (s *Store) Delta(t *Task, text string) error {
 	t.Answer += text
 	return s.persist(t, Event{TaskID: t.ID, Type: "delta", Text: text}, "", "")
+}
+
+func (s *Store) ThinkingDelta(t *Task, text string) error {
+	t.Thinking += text
+	return s.persist(t, Event{TaskID: t.ID, Type: "thinking", Text: text}, "", "")
 }
 
 func (s *Store) persist(t *Task, event Event, kind, summary string) error {

@@ -156,7 +156,10 @@ export function getContextStatus(thread: Thread, session: Session): ContextStatu
   const limitTokens = model?.contextTokens && model.contextTokens > 0
     ? model.contextTokens
     : DEFAULT_CONTEXT_TOKENS
-  const completedTurns = thread.turns.filter(t => t.status === 'completed').length
+  // Turns before the latest notes are no longer sent to the model.
+  const condensed = thread.turns.map(t => t.status === 'completed' && !!t.summary).lastIndexOf(true)
+  const completedTurns = thread.turns.slice(Math.max(0, condensed))
+    .filter(t => t.status === 'completed' && !t.compact).length
 
   let usedTokens = 0
   for (let i = thread.turns.length - 1; i >= 0; i--) {
@@ -187,7 +190,7 @@ export function getContextStatus(thread: Thread, session: Session): ContextStatu
       completedTurns,
       maxTurns: MAX_HISTORY_TURNS,
       level: 'full',
-      reason: '当前对话上下文已超出模型限制，请在项目下发起新对话继续。',
+      reason: '当前对话上下文已超出模型限制，可带上要点发起新对话继续。',
     }
   }
   if (completedTurns >= MAX_HISTORY_TURNS) {
@@ -198,7 +201,7 @@ export function getContextStatus(thread: Thread, session: Session): ContextStatu
       completedTurns,
       maxTurns: MAX_HISTORY_TURNS,
       level: 'full',
-      reason: `当前对话已达连续上下文上限（${MAX_HISTORY_TURNS} 轮），建议发起新对话。`,
+      reason: `当前对话已达连续上下文上限（${MAX_HISTORY_TURNS} 轮），请压缩上下文，或带上要点发起新对话。`,
     }
   }
   if (ratio >= 0.9) {
@@ -209,7 +212,7 @@ export function getContextStatus(thread: Thread, session: Session): ContextStatu
       completedTurns,
       maxTurns: MAX_HISTORY_TURNS,
       level: 'full',
-      reason: `上下文占用已达 ${Math.round(ratio * 100)}%，建议发起新对话以保证回答质量。`,
+      reason: `上下文占用已达 ${Math.round(ratio * 100)}%，请压缩上下文，或带上要点发起新对话。`,
     }
   }
   if (ratio >= 0.75 || completedTurns >= MAX_HISTORY_TURNS - 2) {
@@ -221,8 +224,8 @@ export function getContextStatus(thread: Thread, session: Session): ContextStatu
       maxTurns: MAX_HISTORY_TURNS,
       level: 'warn',
       reason: completedTurns >= MAX_HISTORY_TURNS - 2
-        ? `当前已连续对话 ${completedTurns}/${MAX_HISTORY_TURNS} 轮，上下文即将不足，可准备发起新对话。`
-        : `上下文占用已达 ${Math.round(ratio * 100)}%，即将不足，可准备发起新对话。`,
+        ? `当前已连续对话 ${completedTurns}/${MAX_HISTORY_TURNS} 轮，上下文即将不足，可压缩上下文或发起新对话。`
+        : `上下文占用已达 ${Math.round(ratio * 100)}%，即将不足，可压缩上下文或发起新对话。`,
     }
   }
   return {

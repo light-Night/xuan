@@ -18,6 +18,7 @@ const (
 	Edit        = "edit"
 	Web         = "web"
 	Search      = "search"
+	Browser     = "browser"
 	CommandKind = "command"
 	MCP         = "mcp"
 )
@@ -40,6 +41,7 @@ type Permissions struct {
 	Write    bool     `json:"write"`
 	Web      bool     `json:"web"`
 	Search   bool     `json:"search"`
+	Browser  bool     `json:"browser"`
 	Command  bool     `json:"command"`
 	MCP      bool     `json:"mcp"`
 	Roots    []string `json:"roots"`
@@ -53,7 +55,7 @@ func Grants(names, roots []string) Permissions {
 	network := slices.Contains(names, "network")
 	return Permissions{
 		Read: slices.Contains(names, "read"), Write: slices.Contains(names, "write"),
-		Web: network, Search: network, Command: slices.Contains(names, "command"),
+		Web: network, Search: network, Browser: network, Command: slices.Contains(names, "command"),
 		MCP: slices.Contains(names, "mcp"), Roots: append([]string{}, roots...),
 	}
 }
@@ -69,6 +71,9 @@ type Call struct {
 	NewText   string          `json:"new_text,omitempty"`
 	URL       string          `json:"url,omitempty"`
 	Query     string          `json:"query,omitempty"`
+	Action    string          `json:"action,omitempty"`
+	Selector  string          `json:"selector,omitempty"`
+	Value     string          `json:"value,omitempty"`
 	Name      string          `json:"name,omitempty"`
 	Args      []string        `json:"args,omitempty"`
 	Server    string          `json:"server,omitempty"`

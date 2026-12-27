@@ -197,6 +197,12 @@ func (s Server) Public(web fs.FS) http.Handler {
 		refs, err := s.Agent.Search(r.Context(), r.URL.Query().Get("q"), r.URL.Query()["root"])
 		return object{"citations": refs}, err
 	}))
+	mux.Handle("POST /api/search/reindex", endpoint(func(r *http.Request, d access.Device) (any, error) {
+		if !d.Has("read") {
+			return nil, agent.ErrDenied
+		}
+		return object{"ok": true}, s.Agent.Reindex(r.Context())
+	}))
 	for _, pattern := range []string{"GET /api/memories", "POST /api/memories", "PUT /api/memories/{id}", "DELETE /api/memories/{id}"} {
 		mux.Handle(pattern, endpoint(s.memories))
 	}

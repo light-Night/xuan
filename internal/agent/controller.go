@@ -3,6 +3,7 @@
 package agent
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"database/sql"
@@ -67,19 +68,28 @@ type Spec struct {
 	Permissions []string `json:"permissions"`
 	Roots       []string `json:"roots"`
 	UseMemory   bool     `json:"useMemory"`
+	Fast        bool     `json:"fast,omitempty"`
+	Compact     bool     `json:"compact,omitempty"`
+	CarryFrom   string   `json:"carryFrom,omitempty"`
 	SkillID     string   `json:"skillId,omitempty"`
 	AutoRun     bool     `json:"autoRun,omitempty"`
 }
 
 func buildInitialPlan(t store.Task) []store.PlanStep {
 	plan := []store.PlanStep{{ID: "prepare", Title: "分析需求与规划执行", Status: "pending"}}
+	if t.Compact {
+		return append(plan, condenseStep())
+	}
+	if t.CarryFrom != "" {
+		plan = append(plan, condenseStep())
+	}
 	if t.Skill != nil {
 		plan = append(plan, store.PlanStep{ID: "skill", Title: "应用技能：" + t.Skill.Name, Status: "pending"})
 	}
 	if t.UseMemory {
 		plan = append(plan, store.PlanStep{ID: "memory", Title: "结合已确认的长期记忆", Status: "pending"})
 	}
-	if slices.Contains(t.Permissions, "read") && len(t.Roots) > 0 {
+	if !t.Fast && slices.Contains(t.Permissions, "read") && len(t.Roots) > 0 {
 		title := "检索已选目录内容"
 		if t.Project != nil {
 			title = "检索项目资料"
@@ -222,13 +232,22 @@ func (c *Controller) createTask(ctx context.Context, d access.Device, in Spec, a
 	}
 	t := store.Task{
 		ID: rand.Text(), DeviceID: d.ID, ParentID: in.ParentID, CreatedAt: time.Now().UTC(), Status: "planned",
-		Prompt: prompt, Model: in.Model, LocalOnly: in.LocalOnly, UseMemory: in.UseMemory,
+		Prompt: prompt, Model: in.Model, LocalOnly: in.LocalOnly, UseMemory: in.UseMemory, Fast: in.Fast,
+		Compact: in.Compact, CarryFrom: in.CarryFrom,
 		Permissions: append([]string{}, in.Permissions...), Roots: append([]string{}, in.Roots...),
 		Citations: []store.Citation{},
 	}
-	if t.ParentID != "" {
-		prev, err := c.store.Get(ctx, t.ParentID)
-		if err != nil || prev.Status != "completed" || !Visible(d, prev) {
+	if t.ParentID != "" && t.CarryFrom != "" || t.Compact && t.ParentID == "" {
+		return store.Task{}, ErrInvalid
+	}
+	if source := cmp.Or(t.ParentID, t.CarryFrom); source != "" {
+		prev, err := c.store.Get(ctx, source)
+		if err != nil || !Visible(d, prev) {
+			return store.Task{}, ErrDenied
+		}
+		// A new conversation may also pick up from a turn that failed, for
+		// example because its context no longer fits the model.
+		if prev.Status != "completed" && (t.ParentID != "" || !slices.Contains([]string{"failed", "stopped", "interrupted"}, prev.Status)) {
 			return store.Task{}, ErrDenied
 		}
 		parentProject := ""
@@ -250,11 +269,13 @@ func (c *Controller) createTask(ctx context.Context, d access.Device, in Spec, a
 			return store.Task{}, ErrDenied
 		}
 	}
-	skill, err := c.resolveSkill(ctx, in.SkillID, prompt)
-	if err != nil {
-		return store.Task{}, err
+	if !t.Compact {
+		skill, err := c.resolveSkill(ctx, in.SkillID, prompt)
+		if err != nil {
+			return store.Task{}, err
+		}
+		t.Skill = skill
 	}
-	t.Skill = skill
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	workdir, err := c.bindProject(ctx, d, &t, in.ProjectID)
@@ -291,6 +312,9 @@ func (c *Controller) createTask(ctx context.Context, d access.Device, in Spec, a
 		t.Steps = append(t.Steps, "按需使用已选工具（"+strings.Join(names, "、")+"），敏感操作先确认")
 	}
 	t.Steps = append(t.Steps, "整理结果并回答")
+	if t.Compact {
+		t.Steps = []string{"整理此前对话要点"}
+	}
 	t.Plan = buildInitialPlan(t)
 	if !autoRun {
 		err = c.store.Save(&t, "planned", string(selected.Kind)+" / "+selected.ID+" · "+t.Reason)

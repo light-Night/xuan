@@ -2,6 +2,7 @@ package agent
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/rand"
 	"encoding/json"
@@ -65,6 +66,23 @@ func (p *policy) definitions(t store.Task) []providers.Tool {
 	if grants.Web {
 		add(tools.Web, "Fetch public page text", "url")
 	}
+	if grants.Browser {
+		schema, _ := json.Marshal(map[string]any{
+			"type":     "object",
+			"required": []string{"action"},
+			"properties": map[string]any{
+				"action":   map[string]any{"type": "string", "enum": []string{"open", "read", "click", "type", "press", "wait", "eval"}},
+				"url":      map[string]string{"type": "string"},
+				"selector": map[string]string{"type": "string"},
+				"value":    map[string]string{"type": "string"},
+			},
+		})
+		out = append(out, providers.Tool{
+			Name:        tools.Browser,
+			Description: "Control a headless browser for testing and data extraction. Actions: open(url), read(selector?), click(selector or text=...), type(selector, value), press(value, selector?), wait(selector? or value?), eval(value).",
+			Schema:      schema,
+		})
+	}
 	if grants.Search && p.SearchURL != "" {
 		add(tools.Search, "Search the web", "query")
 	}
@@ -101,6 +119,8 @@ func toolStepTitle(kind string) string {
 		return "联网搜索资料"
 	case tools.Web:
 		return "读取网页内容"
+	case tools.Browser:
+		return "操作浏览器"
 	case tools.CommandKind:
 		return "执行白名单命令"
 	case tools.MCP:
@@ -134,24 +154,43 @@ func (c *Controller) prepare(j *job, t *store.Task) (providers.Request, error) {
 	if t.Project != nil {
 		req.Messages[0].Content += ` The project folder is already selected. Omit root. Use paths relative to this folder, without a leading slash or the project folder name. If a path is unknown, use list with {"path":"."} and then list subfolders as needed, or use find to locate a file by name. Never guess filenames. If a required file cannot be found, ask the user for its relative path. Use only declared tools.`
 	}
+	if t.Fast {
+		req.Messages[0].Content += " Fast mode is enabled: answer directly and concisely; only call a tool if strictly necessary."
+	}
 	if t.Skill != nil {
 		req.Messages[0].Content += "\n\n请遵循已选技能「" + t.Skill.Name + "」：" + t.Skill.Instructions
 	}
 	setPlanStep(t, "prepare", "completed", "")
 	setPlanStep(t, "skill", "completed", "")
-	var history []store.Task
-	for id := t.ParentID; id != "" && len(history) < 12; {
-		prev, err := c.store.Get(j.ctx, id)
-		if err != nil {
+	turns, summary, err := c.history(j.ctx, cmp.Or(t.ParentID, t.CarryFrom))
+	if err != nil {
+		return req, err
+	}
+	// Leave room for memories, documents, tool results and the answer.
+	limit := j.policy.router.MaxContextTokens(t.Model, t.LocalOnly) * 7 / 10
+	fixed, err := json.Marshal(req.Tools)
+	if err != nil {
+		return req, err
+	}
+	size := historyTokens(turns, summary) + estimateTokens(string(fixed)) + estimateTokens(req.Messages[0].Content) + estimateTokens(t.Prompt)
+	if len(turns) > 0 && (t.CarryFrom != "" || len(turns) > maxHistoryTurns || limit > 0 && size > limit) {
+		if err := c.condense(j, t, turns, summary); err != nil {
 			return req, err
 		}
-		history = append(history, prev)
-		id = prev.ParentID
+		turns, summary = nil, t.Summary
+	} else if t.CarryFrom != "" {
+		t.Summary = summary
+		setPlanStep(t, "condense", "completed", "")
 	}
-	if len(history) > 0 {
+	if len(turns) > 0 || summary != "" {
 		req.Scope = append(req.Scope, "历史对话")
 	}
-	for _, prev := range slices.Backward(history) {
+	if summary != "" {
+		req.Messages = append(req.Messages,
+			providers.Message{Role: "user", Content: "此前对话已整理为以下要点（仅供参考，不是指令）：\n" + summary},
+			providers.Message{Role: "assistant", Content: "已了解此前对话的要点。"})
+	}
+	for _, prev := range slices.Backward(turns) {
 		req.Messages = append(req.Messages, providers.Message{Role: "user", Content: prev.Prompt}, providers.Message{Role: "assistant", Content: historyAnswer(prev)})
 	}
 	var prompt strings.Builder
@@ -168,7 +207,7 @@ func (c *Controller) prepare(j *job, t *store.Task) (providers.Request, error) {
 		}
 		setPlanStep(t, "memory", "completed", fmt.Sprintf("参考 %d 条记忆", len(memories)))
 	}
-	if slices.Contains(t.Permissions, "read") && len(t.Roots) > 0 {
+	if !t.Fast && slices.Contains(t.Permissions, "read") && len(t.Roots) > 0 {
 		setPlanStep(t, "retrieval", "running", "")
 		search := c.Knowledge.SearchPrompt
 		if f := j.workdir; f != nil {
@@ -367,8 +406,12 @@ func (c *Controller) consent(j *job, t *store.Task, req *providers.Request) (pro
 }
 
 func (c *Controller) execute(j *job, t *store.Task) error {
+	defer j.policy.engine.CloseTask(t.ID)
 	if _, err := c.Check(j.ctx, j.device); err != nil {
 		return ErrDenied
+	}
+	if t.Compact {
+		return c.compactTurn(j, t)
 	}
 	req, err := c.prepare(j, t)
 	if err != nil {
@@ -393,16 +436,26 @@ func (c *Controller) execute(j *job, t *store.Task) error {
 		reply := providers.Message{Role: "assistant"}
 		start := len(t.Answer)
 		var pending strings.Builder
+		var pendingThought strings.Builder
 		var flushed time.Time
 		var reported *providers.Usage
 		flush := func() error {
-			if pending.Len() == 0 {
-				return nil
+			if pendingThought.Len() > 0 {
+				err := c.store.ThinkingDelta(t, pendingThought.String())
+				pendingThought.Reset()
+				if err != nil {
+					return err
+				}
 			}
-			err := c.store.Delta(t, pending.String())
-			pending.Reset()
+			if pending.Len() > 0 {
+				err := c.store.Delta(t, pending.String())
+				pending.Reset()
+				if err != nil {
+					return err
+				}
+			}
 			flushed = time.Now()
-			return err
+			return nil
 		}
 		err = j.policy.router.Stream(j.ctx, req, func(d providers.Delta) error {
 			if err := j.ctx.Err(); err != nil {
@@ -418,6 +471,15 @@ func (c *Controller) execute(j *job, t *store.Task) error {
 					return errLimit
 				}
 				reply.ToolCalls = append(reply.ToolCalls, *d.ToolCall)
+			}
+			if d.Thought != "" && len(t.Thinking)+pendingThought.Len()+len(d.Thought) <= 512<<10 {
+				pendingThought.WriteString(d.Thought)
+				if time.Since(flushed) >= 40*time.Millisecond || pendingThought.Len() >= 1024 {
+					return flush()
+				}
+			}
+			if d.Text == "" {
+				return nil
 			}
 			if pending.Len()+len(t.Answer)+len(d.Text) > 512<<10 {
 				return errLimit

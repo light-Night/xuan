@@ -8,6 +8,7 @@ import { Knowledge, Memories, Skills } from './Library'
 import { ModelSettings } from './ModelSettings'
 import { buildThreads, getContextStatus, getProjectNewChatState } from './threads'
 import { applyEvent } from './useTasks'
+import { Workspace } from './Workspace'
 
 const session: Session = {
   csrf: 'test',
@@ -252,10 +253,11 @@ it('renders multi-turn conversation in one thread, guides new project chat when 
   }
   const api = vi.fn().mockResolvedValue({ deleted: ['t1', 't2'] })
   const onDelete = vi.fn()
-  const onNewInProject = vi.fn()
+  const onNewChat = vi.fn()
+  const created = vi.fn()
   const open = vi.fn()
   render(<Conversation task={t2} tasks={[t2, t1]} api={api} session={session} ready
-    created={vi.fn()} open={open} onDelete={onDelete} onNewInProject={onNewInProject} />)
+    created={created} open={open} onDelete={onDelete} onNewChat={onNewChat} />)
 
   expect(screen.getByText('首轮问题')).toBeTruthy()
   expect(screen.getByText('第二轮问题')).toBeTruthy()
@@ -263,7 +265,13 @@ it('renders multi-turn conversation in one thread, guides new project chat when 
   expect(screen.getByTestId('context-banner')).toBeTruthy()
 
   fireEvent.click(screen.getByTestId('new-project-chat'))
-  expect(onNewInProject).toHaveBeenCalledWith(project)
+  expect(onNewChat).toHaveBeenCalledWith(project, t2)
+
+  fireEvent.click(screen.getByText('压缩并继续'))
+  await waitFor(() => expect(created).toHaveBeenCalled())
+  expect(api).toHaveBeenCalledWith('tasks', 'POST', expect.objectContaining({
+    parentId: 't2', compact: true, autoRun: true, permissions: ['read'], roots: ['notes'],
+  }))
 
   fireEvent.click(screen.getByTestId('delete-thread'))
   fireEvent.click(screen.getByTestId('confirm-delete-thread'))
@@ -458,4 +466,57 @@ it('creates and deletes custom skills while keeping built-in skills read-only', 
     ['skills', 'POST', { name: '竞品分析', description: '', keywords: ['竞品', '对比'], instructions: '做竞品分析', scaffold: '' }],
     ['skills/c1', 'DELETE'],
   ])
+})
+
+it('counts only turns after the latest notes and keeps a conversation usable when compressing fails', () => {
+  const turn = (n: number, extra: Partial<Task> = {}): Task => ({
+    ...task, id: `n${n}`, parentId: n ? `n${n - 1}` : '', prompt: `问题${n}`, answer: '答', status: 'completed',
+    createdAt: new Date(Date.UTC(2026, 11, 20, 1, n)).toISOString(), ...extra,
+  })
+  const long = Array.from({ length: 12 }, (_, n) => turn(n))
+  const status = (turns: Task[]) => getContextStatus(buildThreads([...turns].reverse())[0], session)
+  expect(status(long).level).toBe('full')
+  const notes = turn(12, { compact: true, summary: '要点' })
+  expect(status([...long, notes])).toMatchObject({ level: 'ok', completedTurns: 0 })
+  expect(status([...long, notes, turn(13)]).completedTurns).toBe(1)
+
+  const failed = turn(1, { compact: true, status: 'failed', error: 'model unavailable' })
+  render(<Conversation task={failed} tasks={[failed, turn(0)]} api={vi.fn()} session={session} ready
+    created={vi.fn()} open={vi.fn()} />)
+  expect(screen.getByTestId('prompt')).toBeTruthy()
+})
+
+it('starts a new conversation with the grants and notes of the previous one', async () => {
+  const from: Task = { ...task, id: 'old', prompt: '旧对话', status: 'completed', permissions: ['read'], roots: ['notes'] }
+  const api = vi.fn().mockImplementation(async (path: string) => path === 'skills' ? { skills: [] } : task)
+  render(<Composer api={api} session={session} initialCarry={from} ready created={vi.fn()} />)
+  expect(screen.getByTestId('carry-chip').textContent).toContain('旧对话')
+  fireEvent.change(screen.getByTestId('prompt'), { target: { value: '接着做' } })
+  fireEvent.click(screen.getByTestId('create'))
+  await waitFor(() => expect(api).toHaveBeenCalledWith('tasks', 'POST', expect.objectContaining({
+    parentId: '', carryFrom: 'old', permissions: ['read'], roots: ['notes'],
+  })))
+})
+
+it('keeps a panel opened right after starting a new chat, and closes it on browser navigation', async () => {
+  vi.stubGlobal('EventSource', class { close() {} })
+  vi.stubGlobal('fetch', vi.fn(async (url: string) => Response.json(
+    url.startsWith('/api/tasks') ? { tasks: [{ ...task, status: 'completed', answer: '好的' }], seq: 1 } : {})))
+  const navigated = () => new Promise(done => window.addEventListener('hashchange', () => setTimeout(done), { once: true }))
+  let event = navigated()
+  location.hash = 'task=1'
+  await event
+  render(<Workspace session={session} refresh={vi.fn()} unpair={vi.fn()} />)
+  await screen.findByTestId('answer')
+  event = navigated()
+  fireEvent.click(screen.getByTestId('new-chat'))
+  fireEvent(window, new Event('xuan:manage-models'))
+  expect(screen.getByRole('dialog')).toBeTruthy()
+  await event
+  expect(screen.getByRole('dialog')).toBeTruthy()
+  event = navigated()
+  location.hash = 'task=1'
+  await event
+  await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+  location.hash = ''
 })

@@ -17,11 +17,13 @@ import (
 // Engine holds immutable host policy and ephemeral, single-use approvals.
 // On policy replacement, cancel tasks on the old engine before switching.
 type Engine struct {
-	cfg     Config
-	roots   map[string]os.FileInfo
-	files   sync.Mutex
-	mu      sync.Mutex
-	pending map[string]pending
+	cfg       Config
+	roots     map[string]os.FileInfo
+	files     sync.Mutex
+	mu        sync.Mutex
+	pending   map[string]pending
+	browserMu sync.Mutex
+	browsers  map[string]*browserSession
 }
 
 type pending struct {
@@ -84,7 +86,7 @@ func New(c Config) (*Engine, error) {
 		server.Tools = slices.Clone(server.Tools)
 		c.Servers[name] = server
 	}
-	return &Engine{cfg: c, roots: roots, pending: make(map[string]pending)}, nil
+	return &Engine{cfg: c, roots: roots, pending: make(map[string]pending), browsers: make(map[string]*browserSession)}, nil
 }
 
 func validText(s string) bool {
@@ -109,6 +111,8 @@ func (p Permissions) allows(c Call) bool {
 		return p.Web
 	case Search:
 		return p.Search
+	case Browser:
+		return p.Browser
 	case CommandKind:
 		return p.Command && contains(p.Commands, c.Name)
 	case MCP:
@@ -265,6 +269,47 @@ func (e *Engine) Execute(ctx context.Context, s Scope, c Call, onApproval func(A
 			return Result{}, ErrInvalid
 		}
 		a.Target, a.Detail = e.cfg.SearchURL, c.Query
+	case Browser:
+		switch c.Action {
+		case "open":
+			if err := browserURL(c.URL); err != nil {
+				return Result{}, err
+			}
+			a.Target, a.Detail = "open "+c.URL, c.URL
+		case "read":
+			if len(c.Selector) > 1024 || !validText(c.Selector) {
+				return Result{}, ErrInvalid
+			}
+			a.Target, a.Detail = "read", c.Selector
+		case "wait":
+			if (strings.TrimSpace(c.Selector) == "" && strings.TrimSpace(c.Value) == "") ||
+				len(c.Selector) > 1024 || len(c.Value) > 1024 || !validText(c.Selector) || !validText(c.Value) {
+				return Result{}, ErrInvalid
+			}
+			a.Target, a.Detail = "wait", strings.TrimSpace(c.Selector+" "+c.Value)
+		case "click":
+			if strings.TrimSpace(c.Selector) == "" || len(c.Selector) > 1024 || !validText(c.Selector) {
+				return Result{}, ErrInvalid
+			}
+			a.Target, a.Detail = "click "+c.Selector, c.Selector
+		case "type":
+			if strings.TrimSpace(c.Selector) == "" || len(c.Selector) > 1024 || len(c.Value) > 16384 || !validText(c.Selector) || !validText(c.Value) {
+				return Result{}, ErrInvalid
+			}
+			a.Target, a.Detail = "type "+c.Selector, c.Selector+" = "+c.Value
+		case "press":
+			if strings.TrimSpace(c.Value) == "" || len(c.Value) > 64 || len(c.Selector) > 1024 || !validText(c.Value) || !validText(c.Selector) {
+				return Result{}, ErrInvalid
+			}
+			a.Target, a.Detail = "press "+c.Value, c.Value
+		case "eval":
+			if strings.TrimSpace(c.Value) == "" || len(c.Value) > 16384 || !validText(c.Value) {
+				return Result{}, ErrInvalid
+			}
+			a.Target, a.Detail = "eval", c.Value
+		default:
+			return Result{}, ErrInvalid
+		}
 	case CommandKind:
 		cmd, ok := e.cfg.Commands[c.Name]
 		if !ok || !cmd.matches(c.Args) {
@@ -286,7 +331,9 @@ func (e *Engine) Execute(ctx context.Context, s Scope, c Call, onApproval func(A
 		a.Target, a.Detail = server.URL+" "+c.Name, string(c.Arguments)
 	}
 	a.Summary = c.Kind + " " + a.Target
-	if (c.Kind != Read && c.Kind != List && c.Kind != Find) || !e.cfg.PreapproveReads {
+	preapproved := c.Kind == Read || c.Kind == List || c.Kind == Find ||
+		(c.Kind == Browser && (c.Action == "read" || c.Action == "wait"))
+	if !preapproved || !e.cfg.PreapproveReads {
 		if err := s.check(ctx); err != nil {
 			return Result{}, err
 		}
@@ -308,6 +355,8 @@ func (e *Engine) Execute(ctx context.Context, s Scope, c Call, onApproval func(A
 		return e.file(run, s, c, before)
 	case Web, Search:
 		return e.fetch(run, s, c)
+	case Browser:
+		return e.runBrowser(run, s, c)
 	case CommandKind:
 		return e.runCommand(run, c, s.Workdir)
 	case MCP:
