@@ -1,10 +1,11 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react'
 import {
-  ArrowLeft, Check, Cloud, Cpu, FolderOpen, KeyRound, LoaderCircle, MonitorSmartphone,
+  ArrowLeft, BarChart3, Check, Cloud, Cpu, FolderOpen, KeyRound, LoaderCircle, MonitorSmartphone,
   Orbit, Pencil, Plus, RefreshCw, ShieldCheck, Star, Trash2,
 } from 'lucide-react'
 import { errorText, HttpError, type Client, type Session } from './api'
 import { ErrorNote } from './Shared'
+import { TokenStats } from './TokenStats'
 import type { PageProps } from './Workspace'
 import './models.css'
 
@@ -124,6 +125,7 @@ function Editor({ api, models, entry, cancel, save, busy, error }: {
 }
 
 export function ModelSettings({ api, session, refresh, folders, device }: Props) {
+  const [tab, setTab] = useState<'models' | 'tokens'>('models')
   const [data, setData] = useState<Settings>()
   const [editor, setEditor] = useState<Entry>()
   const [remove, setRemove] = useState<Entry>()
@@ -140,7 +142,7 @@ export function ModelSettings({ api, session, refresh, folders, device }: Props)
     return () => { active = false }
   }, [api, editable])
 
-  function reset() { setEditor(undefined); setRemove(undefined); setMessage(''); setError('') }
+  function reset() { setTab('models'); setEditor(undefined); setRemove(undefined); setMessage(''); setError('') }
   async function change(input: Change) {
     if (busy || !data) return
     setBusy(true)
@@ -201,12 +203,17 @@ export function ModelSettings({ api, session, refresh, folders, device }: Props)
 
   return <div className="model-settings">
     <nav aria-label="设置分类">
-      <button aria-current="page" disabled={busy} onClick={reset}><Orbit />模型与 API</button>
+      <button aria-current={tab === 'models' ? 'page' : undefined} disabled={busy} onClick={reset}><Orbit />模型与 API</button>
+      <button aria-current={tab === 'tokens' ? 'page' : undefined} disabled={busy}
+        onClick={() => { setTab('tokens'); setEditor(undefined); setRemove(undefined); setError(''); setMessage('') }}>
+        <BarChart3 />Token 统计
+      </button>
       <button disabled={busy} onClick={folders}><FolderOpen />项目目录</button>
       <button disabled={busy} onClick={device}><MonitorSmartphone />设备与权限</button>
     </nav>
-    <div className="model-content stack" key={editor ? 'editor' : remove ? 'remove' : 'list'}>
-      {editor ? <Editor api={api} entry={editor} models={models} save={change} busy={busy} cancel={reset} error={error} />
+    <div className="model-content stack" key={tab === 'tokens' ? 'tokens' : editor ? 'editor' : remove ? 'remove' : 'list'}>
+      {tab === 'tokens' ? <TokenStats api={api} session={session} />
+        : editor ? <Editor api={api} entry={editor} models={models} save={change} busy={busy} cancel={reset} error={error} />
         : remove ? <>
           <h3>移除「{remove.name}」？</h3>
           <p className="hint">所有设备将不再能选择它。已创建的计划可能需要重新创建。历史会话和钥匙串中的共用密钥会保留。</p>

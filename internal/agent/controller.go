@@ -5,6 +5,7 @@ package agent
 import (
 	"context"
 	"crypto/rand"
+	"database/sql"
 	"errors"
 	"log"
 	"slices"
@@ -64,6 +65,114 @@ type Spec struct {
 	Permissions []string `json:"permissions"`
 	Roots       []string `json:"roots"`
 	UseMemory   bool     `json:"useMemory"`
+	SkillID     string   `json:"skillId,omitempty"`
+	AutoRun     bool     `json:"autoRun,omitempty"`
+}
+
+func buildInitialPlan(t store.Task) []store.PlanStep {
+	plan := []store.PlanStep{{ID: "prepare", Title: "分析需求与规划执行", Status: "pending"}}
+	if t.Skill != nil {
+		plan = append(plan, store.PlanStep{ID: "skill", Title: "应用技能：" + t.Skill.Name, Status: "pending"})
+	}
+	if t.UseMemory {
+		plan = append(plan, store.PlanStep{ID: "memory", Title: "结合已确认的长期记忆", Status: "pending"})
+	}
+	if slices.Contains(t.Permissions, "read") && len(t.Roots) > 0 {
+		title := "检索已选目录内容"
+		if t.Project != nil {
+			title = "检索项目资料"
+		}
+		plan = append(plan, store.PlanStep{ID: "retrieval", Title: title, Status: "pending"})
+	}
+	plan = append(plan, store.PlanStep{ID: "answer", Title: "思考并生成结果", Status: "pending"})
+	return plan
+}
+
+func setPlanStep(t *store.Task, id, status, detail string) {
+	for i := range t.Plan {
+		if t.Plan[i].ID == id {
+			t.Plan[i].Status = status
+			if detail != "" {
+				t.Plan[i].Detail = detail
+			}
+			return
+		}
+	}
+}
+
+func insertPlanStepBeforeAnswer(t *store.Task, step store.PlanStep) {
+	idx := slices.IndexFunc(t.Plan, func(s store.PlanStep) bool { return s.ID == "answer" })
+	if idx < 0 {
+		t.Plan = append(t.Plan, step)
+		return
+	}
+	t.Plan = slices.Insert(t.Plan, idx, step)
+}
+
+func markWaitingStep(t *store.Task, kind string) {
+	for i := len(t.Plan) - 1; i >= 0; i-- {
+		if t.Plan[i].Status == "running" {
+			t.Plan[i].Status = "waiting"
+			if kind == "cloud" {
+				t.Plan[i].Detail = "等待确认发送至云端"
+			} else {
+				t.Plan[i].Detail = "等待操作审批"
+			}
+			return
+		}
+	}
+}
+
+func resolveWaitingStep(t *store.Task, allow bool) {
+	for i := len(t.Plan) - 1; i >= 0; i-- {
+		if t.Plan[i].Status == "waiting" {
+			if allow {
+				t.Plan[i].Status = "running"
+				t.Plan[i].Detail = "已批准，继续执行"
+			} else {
+				t.Plan[i].Status = "failed"
+				t.Plan[i].Detail = "已拒绝"
+			}
+			return
+		}
+	}
+}
+
+func finalizePlan(t *store.Task) {
+	for i := range t.Plan {
+		switch t.Status {
+		case "completed":
+			if t.Plan[i].Status == "pending" || t.Plan[i].Status == "running" || t.Plan[i].Status == "waiting" {
+				t.Plan[i].Status = "completed"
+			}
+		case "stopped", "interrupted":
+			if t.Plan[i].Status == "running" || t.Plan[i].Status == "waiting" {
+				t.Plan[i].Status = "stopped"
+			}
+		case "failed":
+			if t.Plan[i].Status == "running" || t.Plan[i].Status == "waiting" {
+				t.Plan[i].Status = "failed"
+			}
+		}
+	}
+}
+
+func cloneTask(t store.Task) store.Task {
+	t.Permissions = slices.Clone(t.Permissions)
+	t.Roots = slices.Clone(t.Roots)
+	t.Steps = slices.Clone(t.Steps)
+	t.Plan = slices.Clone(t.Plan)
+	t.Citations = slices.Clone(t.Citations)
+	if t.Skill != nil {
+		s := *t.Skill
+		s.Keywords = slices.Clone(s.Keywords)
+		t.Skill = &s
+	}
+	if t.Usage != nil {
+		u := *t.Usage
+		t.Usage = &u
+	}
+	return t
 }
 
 // Sharing a chat never conveys access to material from a higher grant.
@@ -92,11 +201,19 @@ func (p *policy) selectModel(d access.Device, t store.Task) (providers.Selection
 	}
 	return p.router.Route(providers.Request{
 		LocalOnly: t.LocalOnly || !d.Has("cloud"), ModelID: t.Model, Tools: p.definitions(t),
-		ContextTokens: len([]rune(t.Prompt)) + 512,
+		ContextTokens: estimateTokens(t.Prompt) + 512,
 	})
 }
 
 func (c *Controller) Plan(ctx context.Context, d access.Device, in Spec) (store.Task, error) {
+	return c.createTask(ctx, d, in, false)
+}
+
+func (c *Controller) Start(ctx context.Context, d access.Device, in Spec) (store.Task, error) {
+	return c.createTask(ctx, d, in, in.AutoRun)
+}
+
+func (c *Controller) createTask(ctx context.Context, d access.Device, in Spec, autoRun bool) (store.Task, error) {
 	prompt := strings.TrimSpace(in.Prompt)
 	if prompt == "" || len(prompt) > 64<<10 || len(in.Permissions) > 8 || len(in.Roots) > 128 {
 		return store.Task{}, ErrInvalid
@@ -131,9 +248,15 @@ func (c *Controller) Plan(ctx context.Context, d access.Device, in Spec) (store.
 			return store.Task{}, ErrDenied
 		}
 	}
+	skill, err := c.resolveSkill(ctx, in.SkillID, prompt)
+	if err != nil {
+		return store.Task{}, err
+	}
+	t.Skill = skill
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if _, err := c.bindProject(ctx, d, &t, in.ProjectID); err != nil {
+	workdir, err := c.bindProject(ctx, d, &t, in.ProjectID)
+	if err != nil {
 		return store.Task{}, err
 	}
 	selected, err := c.policy.selectModel(d, t)
@@ -148,6 +271,9 @@ func (c *Controller) Plan(ctx context.Context, d access.Device, in Spec) (store.
 		first = string(runes[:48]) + "…"
 	}
 	t.Steps = []string{"明确目标：" + first}
+	if t.Skill != nil {
+		t.Steps = append(t.Steps, "应用技能："+t.Skill.Name)
+	}
 	if t.UseMemory {
 		t.Steps = append(t.Steps, "参考已确认的记忆")
 	}
@@ -163,8 +289,25 @@ func (c *Controller) Plan(ctx context.Context, d access.Device, in Spec) (store.
 		t.Steps = append(t.Steps, "按需使用已选工具（"+strings.Join(names, "、")+"），敏感操作先确认")
 	}
 	t.Steps = append(t.Steps, "整理结果并回答")
-	err = c.store.Save(&t, "planned", string(selected.Kind)+" / "+selected.ID+" · "+t.Reason)
-	return t, err
+	t.Plan = buildInitialPlan(t)
+	if !autoRun {
+		err = c.store.Save(&t, "planned", string(selected.Kind)+" / "+selected.ID+" · "+t.Reason)
+		return t, err
+	}
+	if c.closing || len(c.jobs) >= 8 {
+		return store.Task{}, ErrState
+	}
+	if _, err := c.Check(ctx, d.ID); err != nil {
+		return store.Task{}, ErrDenied
+	}
+	t.Status = "running"
+	setPlanStep(&t, "prepare", "running", "")
+	if err := c.store.Save(&t, "running", string(selected.Kind)+" / "+selected.ID+" · "+t.Reason); err != nil {
+		return store.Task{}, err
+	}
+	snapshot := cloneTask(t)
+	c.launchLocked(cloneTask(t), d.ID, workdir)
+	return snapshot, nil
 }
 
 func (c *Controller) Run(ctx context.Context, d access.Device, id string, steps []string) error {
@@ -204,12 +347,22 @@ func (c *Controller) Run(ctx context.Context, d access.Device, id string, steps 
 	if _, err := c.Check(ctx, d.ID); err != nil {
 		return ErrDenied
 	}
+	if len(t.Plan) == 0 {
+		t.Plan = buildInitialPlan(t)
+	}
 	t.Status = "running"
+	setPlanStep(&t, "prepare", "running", "")
 	if err := c.store.Save(&t, "running", "开始执行已确认的计划"); err != nil {
 		return err
 	}
+	c.launchLocked(cloneTask(t), d.ID, workdir)
+	return nil
+}
+
+func (c *Controller) launchLocked(t store.Task, deviceID string, workdir *tools.Folder) {
+	id := t.ID
 	run, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
-	j := &job{ctx: run, cancel: cancel, device: d.ID, policy: c.policy, workdir: workdir}
+	j := &job{ctx: run, cancel: cancel, device: deviceID, policy: c.policy, workdir: workdir}
 	c.jobs[id] = j
 	c.wg.Add(1)
 	go func() {
@@ -233,11 +386,11 @@ func (c *Controller) Run(ctx context.Context, d access.Device, id string, steps 
 		if errors.Is(err, errUnknown) {
 			t.Error = errUnknown.Error()
 		}
+		finalizePlan(&t)
 		if err := c.store.Save(&t, t.Status, strings.TrimSpace(t.Status+" "+t.Error)); err != nil {
 			log.Print("could not persist final task state")
 		}
 	}()
-	return nil
 }
 
 func (c *Controller) Stop(ctx context.Context, d access.Device, id string) error {
@@ -259,6 +412,84 @@ func (c *Controller) Stop(ctx context.Context, d access.Device, id string) error
 	}
 	t.Status = "stopped"
 	return c.store.Save(&t, "stopped", "计划已取消")
+}
+
+func (c *Controller) DeleteTasks(ctx context.Context, d access.Device, ids []string, includeThread bool) ([]string, error) {
+	if !d.Has("chat") {
+		return nil, ErrDenied
+	}
+	if len(ids) == 0 || len(ids) > 256 {
+		return nil, ErrInvalid
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closing {
+		return nil, ErrState
+	}
+	all, _, err := c.store.List(ctx)
+	if err != nil {
+		return nil, err
+	}
+	byID := make(map[string]store.Task, len(all))
+	children := make(map[string][]string)
+	for _, t := range all {
+		byID[t.ID] = t
+		if t.ParentID != "" {
+			children[t.ParentID] = append(children[t.ParentID], t.ID)
+		}
+	}
+	targets := make(map[string]bool)
+	collectSubtree := func(root string) {
+		stack := []string{root}
+		for len(stack) > 0 {
+			cur := stack[len(stack)-1]
+			stack = stack[:len(stack)-1]
+			if targets[cur] {
+				continue
+			}
+			targets[cur] = true
+			stack = append(stack, children[cur]...)
+		}
+	}
+	for _, id := range ids {
+		if strings.TrimSpace(id) == "" {
+			return nil, ErrInvalid
+		}
+		t, ok := byID[id]
+		if !ok || !Visible(d, t) {
+			return nil, sql.ErrNoRows
+		}
+		start := id
+		if includeThread {
+			visited := map[string]bool{start: true}
+			for cur := t; cur.ParentID != ""; {
+				parent, ok := byID[cur.ParentID]
+				if !ok || visited[parent.ID] {
+					break
+				}
+				visited[parent.ID] = true
+				start = parent.ID
+				cur = parent
+			}
+		}
+		collectSubtree(start)
+	}
+	deleted := make([]string, 0, len(targets))
+	for id := range targets {
+		t := byID[id]
+		if !Visible(d, t) {
+			return nil, ErrDenied
+		}
+		if c.jobs[id] != nil || t.Status == "running" || t.Status == "waiting" {
+			return nil, ErrState
+		}
+		deleted = append(deleted, id)
+	}
+	slices.Sort(deleted)
+	if err := c.store.DeleteTasks(ctx, deleted); err != nil {
+		return nil, err
+	}
+	return deleted, nil
 }
 
 func (c *Controller) Revoke(device string) {
@@ -302,6 +533,7 @@ func (c *Controller) wait(j *job, t *store.Task, a store.Approval, cloud chan bo
 	}
 	j.approval, j.cloud = &a, cloud
 	t.Status = "waiting"
+	markWaitingStep(t, a.Kind)
 	return c.store.Save(t, "waiting", a.Kind+" · 等待确认")
 }
 
@@ -323,6 +555,7 @@ func (c *Controller) Decide(ctx context.Context, d access.Device, id, approval s
 		return err
 	}
 	t.Status = "running"
+	resolveWaitingStep(&t, allow)
 	kind := "denied"
 	if allow {
 		kind = "approved"

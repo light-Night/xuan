@@ -6,32 +6,64 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"slices"
+	"strings"
 	"sync"
 	"time"
 
 	_ "modernc.org/sqlite"
 )
 
+type TokenUsage struct {
+	PromptTokens     int  `json:"promptTokens"`
+	CompletionTokens int  `json:"completionTokens"`
+	TotalTokens      int  `json:"totalTokens"`
+	ContextTokens    int  `json:"contextTokens,omitempty"`
+	Estimated        bool `json:"estimated,omitempty"`
+}
+
+type PlanStep struct {
+	ID     string `json:"id"`
+	Title  string `json:"title"`
+	Status string `json:"status"`
+	Detail string `json:"detail,omitempty"`
+}
+
+// Skill is a reusable instruction template. Built-in skills are defined by the
+// daemon and never persisted; custom skills live in the skills table.
+type Skill struct {
+	ID           string   `json:"id"`
+	Name         string   `json:"name"`
+	Description  string   `json:"description"`
+	Keywords     []string `json:"keywords"`
+	Instructions string   `json:"instructions"`
+	Scaffold     string   `json:"scaffold,omitempty"`
+	BuiltIn      bool     `json:"builtin"`
+}
+
 type Task struct {
-	ID          string     `json:"id"`
-	DeviceID    string     `json:"deviceId"`
-	ParentID    string     `json:"parentId"`
-	Project     *Project   `json:"project,omitempty"`
-	Prompt      string     `json:"prompt"`
-	Model       string     `json:"model"`
-	LocalOnly   bool       `json:"localOnly"`
-	Permissions []string   `json:"permissions"`
-	Roots       []string   `json:"roots"`
-	UseMemory   bool       `json:"useMemory"`
-	Steps       []string   `json:"steps"`
-	Status      string     `json:"status"`
-	Reason      string     `json:"reason"`
-	Answer      string     `json:"answer"`
-	Error       string     `json:"error"`
-	CreatedAt   time.Time  `json:"createdAt"`
-	UpdatedAt   time.Time  `json:"updatedAt"`
-	Citations   []Citation `json:"citations"`
-	Approval    *Approval  `json:"approval"`
+	ID          string      `json:"id"`
+	DeviceID    string      `json:"deviceId"`
+	ParentID    string      `json:"parentId"`
+	Project     *Project    `json:"project,omitempty"`
+	Prompt      string      `json:"prompt"`
+	Model       string      `json:"model"`
+	LocalOnly   bool        `json:"localOnly"`
+	Permissions []string    `json:"permissions"`
+	Roots       []string    `json:"roots"`
+	UseMemory   bool        `json:"useMemory"`
+	Skill       *Skill      `json:"skill,omitempty"`
+	Steps       []string    `json:"steps"`
+	Plan        []PlanStep  `json:"plan,omitempty"`
+	Status      string      `json:"status"`
+	Reason      string      `json:"reason"`
+	Answer      string      `json:"answer"`
+	Error       string      `json:"error"`
+	CreatedAt   time.Time   `json:"createdAt"`
+	UpdatedAt   time.Time   `json:"updatedAt"`
+	Citations   []Citation  `json:"citations"`
+	Approval    *Approval   `json:"approval"`
+	Usage       *TokenUsage `json:"usage,omitempty"`
 }
 
 type Citation struct {
@@ -93,6 +125,31 @@ func Open(path string) (*Store, error) {
 		);
 		CREATE INDEX IF NOT EXISTS task_audit ON audit(task, seq);
 		CREATE TABLE IF NOT EXISTS settings(id INTEGER PRIMARY KEY, config BLOB NOT NULL);
+		CREATE TABLE IF NOT EXISTS token_usage(
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			task_id TEXT NOT NULL,
+			at_ms INTEGER NOT NULL,
+			model_id TEXT NOT NULL,
+			model_name TEXT NOT NULL,
+			model TEXT NOT NULL,
+			provider TEXT NOT NULL,
+			local INTEGER NOT NULL,
+			prompt_tokens INTEGER NOT NULL,
+			completion_tokens INTEGER NOT NULL,
+			total_tokens INTEGER NOT NULL,
+			estimated INTEGER NOT NULL
+		);
+		CREATE INDEX IF NOT EXISTS token_usage_at ON token_usage(at_ms);
+		CREATE INDEX IF NOT EXISTS token_usage_model ON token_usage(model_id, at_ms);
+		CREATE TABLE IF NOT EXISTS skills(
+			id TEXT PRIMARY KEY,
+			name TEXT NOT NULL,
+			description TEXT NOT NULL,
+			keywords TEXT NOT NULL,
+			instructions TEXT NOT NULL,
+			scaffold TEXT NOT NULL,
+			created_at INTEGER NOT NULL
+		);
 	`)
 	if err == nil {
 		err = s.recover()
@@ -166,6 +223,74 @@ func (s *Store) Projects(ctx context.Context) ([]Project, error) {
 		out = append(out, p)
 	}
 	return out, rows.Err()
+}
+
+// Skills returns user-defined skills newest-first. Built-in skills are
+// supplied by the daemon and are not stored here.
+func (s *Store) Skills(ctx context.Context) ([]Skill, error) {
+	rows, err := s.DB.QueryContext(ctx, `SELECT id,name,description,keywords,instructions,scaffold FROM skills ORDER BY created_at DESC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []Skill{}
+	for rows.Next() {
+		var skill Skill
+		var keywords []byte
+		if err := rows.Scan(&skill.ID, &skill.Name, &skill.Description, &keywords, &skill.Instructions, &skill.Scaffold); err != nil {
+			return nil, err
+		}
+		if len(keywords) > 0 {
+			if err := json.Unmarshal(keywords, &skill.Keywords); err != nil {
+				return nil, err
+			}
+		}
+		out = append(out, skill)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) CreateSkill(ctx context.Context, skill Skill) error {
+	keywords, err := json.Marshal(skill.Keywords)
+	if err != nil {
+		return err
+	}
+	_, err = s.DB.ExecContext(ctx,
+		`INSERT INTO skills(id,name,description,keywords,instructions,scaffold,created_at) VALUES(?,?,?,?,?,?,?)`,
+		skill.ID, skill.Name, skill.Description, keywords, skill.Instructions, skill.Scaffold, time.Now().UTC().UnixMilli())
+	return err
+}
+
+func (s *Store) UpdateSkill(ctx context.Context, skill Skill) error {
+	keywords, err := json.Marshal(skill.Keywords)
+	if err != nil {
+		return err
+	}
+	res, err := s.DB.ExecContext(ctx,
+		`UPDATE skills SET name=?,description=?,keywords=?,instructions=?,scaffold=? WHERE id=?`,
+		skill.Name, skill.Description, keywords, skill.Instructions, skill.Scaffold, skill.ID)
+	if err != nil {
+		return err
+	}
+	if n, err := res.RowsAffected(); err != nil {
+		return err
+	} else if n == 0 {
+		return sql.ErrNoRows
+	}
+	return nil
+}
+
+func (s *Store) DeleteSkill(ctx context.Context, id string) error {
+	res, err := s.DB.ExecContext(ctx, `DELETE FROM skills WHERE id=?`, id)
+	if err != nil {
+		return err
+	}
+	if n, err := res.RowsAffected(); err != nil {
+		return err
+	} else if n == 0 {
+		return sql.ErrNoRows
+	}
+	return nil
 }
 
 // List returns a consistent stream cursor; no change can slip between
@@ -304,4 +429,268 @@ func (s *Store) Audit(ctx context.Context, id string) ([]Audit, error) {
 		out = append(out, a)
 	}
 	return out, rows.Err()
+}
+
+// DeleteTasks removes tasks, their audit trails and prior events in one
+// transaction, then publishes lightweight deletion events for live clients.
+func (s *Store) DeleteTasks(ctx context.Context, ids []string) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	tx, err := s.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for _, id := range ids {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM tasks WHERE id=?`, id); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM audit WHERE task=?`, id); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM events WHERE task=?`, id); err != nil {
+			return err
+		}
+		payload, err := json.Marshal(Event{TaskID: id, Type: "deleted"})
+		if err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO events(task,payload) VALUES(?,?)`, id, payload); err != nil {
+			return err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	close(s.wake)
+	s.wake = make(chan struct{})
+	s.mu.Unlock()
+	return nil
+}
+
+type UsageRecord struct {
+	TaskID           string
+	At               time.Time
+	ModelID          string
+	ModelName        string
+	Model            string
+	Provider         string
+	Local            bool
+	PromptTokens     int
+	CompletionTokens int
+	TotalTokens      int
+	Estimated        bool
+}
+
+type UsageSummary struct {
+	PromptTokens      int64 `json:"promptTokens"`
+	CompletionTokens  int64 `json:"completionTokens"`
+	TotalTokens       int64 `json:"totalTokens"`
+	Requests          int64 `json:"requests"`
+	EstimatedRequests int64 `json:"estimatedRequests"`
+}
+
+type ModelUsage struct {
+	ModelID          string `json:"modelId"`
+	ModelName        string `json:"modelName"`
+	Model            string `json:"model"`
+	Provider         string `json:"provider"`
+	Local            bool   `json:"local"`
+	PromptTokens     int64  `json:"promptTokens"`
+	CompletionTokens int64  `json:"completionTokens"`
+	TotalTokens      int64  `json:"totalTokens"`
+	Requests         int64  `json:"requests"`
+}
+
+type DailyUsage struct {
+	Date             string `json:"date"`
+	PromptTokens     int64  `json:"promptTokens"`
+	CompletionTokens int64  `json:"completionTokens"`
+	TotalTokens      int64  `json:"totalTokens"`
+	Requests         int64  `json:"requests"`
+}
+
+type UsageModel struct {
+	ModelID   string `json:"modelId"`
+	ModelName string `json:"modelName"`
+	Model     string `json:"model"`
+	Provider  string `json:"provider"`
+	Local     bool   `json:"local"`
+}
+
+type TokenStats struct {
+	Summary UsageSummary `json:"summary"`
+	ByModel []ModelUsage `json:"byModel"`
+	Daily   []DailyUsage `json:"daily"`
+	Models  []UsageModel `json:"models"`
+}
+
+type UsageQuery struct {
+	FromMs          int64
+	ToMs            int64
+	ModelID         string
+	TZOffsetMinutes int
+}
+
+func (s *Store) RecordUsage(ctx context.Context, r UsageRecord) error {
+	if r.At.IsZero() {
+		r.At = time.Now().UTC()
+	}
+	total := r.TotalTokens
+	if sum := r.PromptTokens + r.CompletionTokens; sum > total {
+		total = sum
+	}
+	localInt, estInt := 0, 0
+	if r.Local {
+		localInt = 1
+	}
+	if r.Estimated {
+		estInt = 1
+	}
+	_, err := s.DB.ExecContext(ctx,
+		`INSERT INTO token_usage(task_id,at_ms,model_id,model_name,model,provider,local,prompt_tokens,completion_tokens,total_tokens,estimated)
+		 VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
+		r.TaskID, r.At.UTC().UnixMilli(), r.ModelID, r.ModelName, r.Model, r.Provider, localInt,
+		r.PromptTokens, r.CompletionTokens, total, estInt,
+	)
+	return err
+}
+
+func (s *Store) TokenStats(ctx context.Context, q UsageQuery) (TokenStats, error) {
+	stats := TokenStats{
+		ByModel: []ModelUsage{},
+		Daily:   []DailyUsage{},
+		Models:  []UsageModel{},
+	}
+	tz := q.TZOffsetMinutes
+	if tz < -840 || tz > 840 {
+		tz = 0
+	}
+	tzShift := -time.Duration(tz) * time.Minute
+
+	modelRows, err := s.DB.QueryContext(ctx,
+		`SELECT model_id, model_name, model, provider, local FROM token_usage ORDER BY id DESC`)
+	if err != nil {
+		return stats, err
+	}
+	seenModel := map[string]bool{}
+	for modelRows.Next() {
+		var m UsageModel
+		var localInt int
+		if err := modelRows.Scan(&m.ModelID, &m.ModelName, &m.Model, &m.Provider, &localInt); err != nil {
+			modelRows.Close()
+			return stats, err
+		}
+		m.Local = localInt != 0
+		key := m.ModelID
+		if key == "" {
+			key = m.Provider + ":" + m.Model
+		}
+		if !seenModel[key] {
+			seenModel[key] = true
+			stats.Models = append(stats.Models, m)
+		}
+	}
+	if err := modelRows.Close(); err != nil {
+		return stats, err
+	}
+
+	var conds []string
+	var args []any
+	if q.FromMs > 0 {
+		conds = append(conds, "at_ms >= ?")
+		args = append(args, q.FromMs)
+	}
+	if q.ToMs > 0 {
+		conds = append(conds, "at_ms <= ?")
+		args = append(args, q.ToMs)
+	}
+	if q.ModelID != "" {
+		conds = append(conds, "model_id = ?")
+		args = append(args, q.ModelID)
+	}
+	query := `SELECT at_ms, model_id, model_name, model, provider, local, prompt_tokens, completion_tokens, total_tokens, estimated FROM token_usage`
+	if len(conds) > 0 {
+		query += " WHERE " + strings.Join(conds, " AND ")
+	}
+	query += " ORDER BY at_ms ASC"
+
+	rows, err := s.DB.QueryContext(ctx, query, args...)
+	if err != nil {
+		return stats, err
+	}
+	defer rows.Close()
+
+	byModel := map[string]*ModelUsage{}
+	byDay := map[string]*DailyUsage{}
+	for rows.Next() {
+		var atMs int64
+		var modelID, modelName, model, provider string
+		var localInt, estInt int
+		var prompt, completion, total int64
+		if err := rows.Scan(&atMs, &modelID, &modelName, &model, &provider, &localInt, &prompt, &completion, &total, &estInt); err != nil {
+			return stats, err
+		}
+		stats.Summary.PromptTokens += prompt
+		stats.Summary.CompletionTokens += completion
+		stats.Summary.TotalTokens += total
+		stats.Summary.Requests++
+		if estInt != 0 {
+			stats.Summary.EstimatedRequests++
+		}
+
+		mKey := modelID
+		if mKey == "" {
+			mKey = provider + ":" + model
+		}
+		mu, ok := byModel[mKey]
+		if !ok {
+			mu = &ModelUsage{ModelID: modelID, ModelName: modelName, Model: model, Provider: provider, Local: localInt != 0}
+			byModel[mKey] = mu
+		}
+		// Keep latest display name if model was renamed.
+		if modelName != "" {
+			mu.ModelName = modelName
+		}
+		mu.PromptTokens += prompt
+		mu.CompletionTokens += completion
+		mu.TotalTokens += total
+		mu.Requests++
+
+		day := time.UnixMilli(atMs).UTC().Add(tzShift).Format("2006-01-02")
+		du, ok := byDay[day]
+		if !ok {
+			du = &DailyUsage{Date: day}
+			byDay[day] = du
+		}
+		du.PromptTokens += prompt
+		du.CompletionTokens += completion
+		du.TotalTokens += total
+		du.Requests++
+	}
+	if err := rows.Err(); err != nil {
+		return stats, err
+	}
+
+	for _, mu := range byModel {
+		stats.ByModel = append(stats.ByModel, *mu)
+	}
+	slices.SortFunc(stats.ByModel, func(a, b ModelUsage) int {
+		if a.TotalTokens != b.TotalTokens {
+			if a.TotalTokens > b.TotalTokens {
+				return -1
+			}
+			return 1
+		}
+		return strings.Compare(a.ModelName, b.ModelName)
+	})
+	for _, du := range byDay {
+		stats.Daily = append(stats.Daily, *du)
+	}
+	slices.SortFunc(stats.Daily, func(a, b DailyUsage) int {
+		return strings.Compare(a.Date, b.Date)
+	})
+	return stats, nil
 }

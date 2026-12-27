@@ -88,6 +88,29 @@
 .folder-wait .pending { margin-bottom: 6px; font-weight: 600; }
 .folder-wait .text-btn { color: var(--accent); margin-left: auto; }
 .project-form .text-btn { color: var(--accent); }
+.project-notice {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin: 0 3px 12px;
+  padding: 11px 14px;
+  border-radius: 14px;
+  background: var(--tint);
+  border: 1px solid #cce3d7;
+  font-size: 13.5px;
+  color: #164e41;
+}
+.project-notice > span {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 1;
+  min-width: 200px;
+}
+.project-notice svg { width: 16px; height: 16px; flex-shrink: 0; color: var(--accent); }
+.project-notice .primary { min-height: 34px; padding: 5px 14px; font-size: 13px; }
 @media (max-width: 550px) {
   .project-bar { font-size: 13px; gap: 4px; }
   .project-bar button { padding-inline: 6px; font-size: 13px; }

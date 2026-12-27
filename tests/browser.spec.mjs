@@ -25,10 +25,9 @@ async function pair(page, xuan, name, permissions = ['chat']) {
   return xuan.admin('GET', 'devices').devices.find(d => d.name === name).id
 }
 
-async function plan(page, prompt) {
+async function send(page, prompt) {
   await page.getByTestId('prompt').fill(prompt)
   await page.getByTestId('create').click()
-  await status(page, 'planned')
 }
 
 const status = (page, value) =>
@@ -81,17 +80,16 @@ test('project folders persist, narrow retrieval and writes, and keep ordinary ch
   await page.getByTestId('scope').click()
   await expect(page.getByTestId('permission-read')).toBeChecked()
   await expect(page.getByTestId('permission-read')).toBeDisabled()
+  await expect(page.getByTestId('permission-write')).toBeChecked()
   await expect(page.getByTestId('root-notes')).toHaveCount(0)
-  await page.getByTestId('permission-write').check()
   await dialog.getByRole('button', { name: '完成' }).click()
   const text = '周日 10:00'
   xuan.model.enqueue({ tool: { name: 'write', arguments: { root: 'notes', path: '时间.txt', content: text } } })
   xuan.model.enqueue({ chunks: ['已保存。'] })
-  await plan(page, '查找读书会时间，保存到时间.txt。')
+  await send(page, '查找读书会时间，保存到时间.txt。')
   const context = page.getByTestId('project-context')
   await expect(context).toHaveText('项目：春季共读计划 · 读书笔记/春季读书会')
   await expect(context).toBeInViewport()
-  await page.getByTestId('run').click()
   await status(page, 'waiting')
   const prompt = xuan.model.requests[0].body.messages.at(-1).content
   expect(prompt).toContain('周日上午十点')
@@ -105,14 +103,18 @@ test('project folders persist, narrow retrieval and writes, and keep ordinary ch
   await xuan.crashAndRestart()
   await page.reload()
   await expect(context).toHaveText('项目：春季共读计划 · 读书笔记/春季读书会')
-  await plan(page, '还有其他安排吗？')
+  xuan.model.enqueue({ chunks: ['暂无其他安排。'] })
+  await send(page, '还有其他安排吗？')
+  await status(page, 'completed')
   await expect(context).toHaveText('项目：春季共读计划 · 读书笔记/春季读书会')
   await page.getByTestId('new-chat').click()
   await page.getByRole('button', { name: '选择项目' }).click()
   await dialog.getByRole('button', { name: /春季共读计划/ }).click()
   await expect(page.getByRole('button', { name: /春季共读计划.*读书笔记/ })).toBeVisible()
   await page.getByRole('button', { name: '切回普通会话' }).click()
-  await plan(page, '聊聊天')
+  xuan.model.enqueue({ chunks: ['你好！'] })
+  await send(page, '聊聊天')
+  await status(page, 'completed')
   await expect(context).toHaveCount(0)
   await expect(page.locator('.thread .tags')).toBeEmpty()
 })
@@ -131,7 +133,9 @@ test('mobile project picker can cancel a Mac request without blocking ordinary c
   expect(xuan.admin('GET', 'folder-request').pending).toBeNull()
   await checkWidth(page)
   await page.getByRole('button', { name: '关闭', exact: true }).click()
-  await plan(page, '制定计划')
+  xuan.model.enqueue({ chunks: ['已为你列出计划。'] })
+  await send(page, '制定计划')
+  await status(page, 'completed')
 })
 
 test('first project folder needs explicit Mac consent, works immediately and can be revoked from a task', async ({ page, xuan }) => {
@@ -162,8 +166,7 @@ test('first project folder needs explicit Mac consent, works immediately and can
   const [{ id }] = xuan.admin('GET', 'config').roots
   xuan.model.enqueue({ tool: { name: 'read', arguments: { root: id, path: '提纲.md' } } })
   xuan.model.enqueue({ chunks: ['每月选书讨论'] })
-  await plan(page, '阅读提纲，列出读书会主题')
-  await page.getByTestId('run').click()
+  await send(page, '阅读提纲，列出读书会主题')
   await status(page, 'completed')
   expect(xuan.model.requests[1].body.messages.at(-1).content).toBe('每月选书讨论')
   const activeChat = page.url()
@@ -203,7 +206,7 @@ test('first project folder needs explicit Mac consent, works immediately and can
   await expect(page.getByTestId('prompt')).toHaveValue('接下来讨论什么？')
 })
 
-test('desktop edits a plan, checks a citation and approves a local write', async ({ page, xuan }) => {
+test('desktop auto-plans, checks a citation and approves a local write', async ({ page, xuan }) => {
   await pair(page, xuan, '桌面浏览器', ['chat', 'read', 'write'])
   const output = join(xuan.notes, 'summary.md')
   xuan.model.enqueue({
@@ -215,14 +218,10 @@ test('desktop edits a plan, checks a citation and approves a local write', async
     await page.getByTestId(id).check()
   }
   await page.getByRole('dialog').getByRole('button', { name: '完成' }).click()
-  await plan(page, '查找读书会的时间和地点，把活动安排写入 summary.md。')
-  const edited = '核对读书会通知中的日期、时间与地点'
-  await page.getByTestId('step-0').fill(edited)
-  expect(xuan.model.requests).toHaveLength(0)
-  await page.getByTestId('run').click()
+  await send(page, '查找读书会的时间和地点，把活动安排写入 summary.md。')
   await status(page, 'waiting')
+  await expect(page.getByTestId('execution-plan')).toContainText('等待操作审批')
   const userMessage = xuan.model.requests[0].body.messages.at(-1).content
-  expect(userMessage).toContain(edited)
   expect(userMessage).toContain(source)
   await expect(page.locator('pre')).toContainText(summary)
   expect(existsSync(output)).toBe(false)
@@ -253,8 +252,7 @@ test('mobile stops a live stream, reconnects, syncs desktop work and loses acces
       const phone = await mobile.newPage()
       const id = await pair(phone, xuan, '手机浏览器')
       xuan.model.enqueue({ chunks: ['正在整理提纲'], hold: true })
-      await plan(phone, '整理本周计划')
-      await phone.getByTestId('run').click()
+      await send(phone, '整理本周计划')
       await expect(phone.getByText('正在整理提纲', { exact: false })).toBeVisible()
       await checkWidth(phone)
       await phone.getByTestId('stop').click()
@@ -268,8 +266,7 @@ test('mobile stops a live stream, reconnects, syncs desktop work and loses acces
       await pair(page, xuan, '桌面浏览器')
       const prompt = '列出出行清单'
       xuan.model.enqueue({ chunks: ['雨伞和水杯。'] })
-      await plan(page, prompt)
-      await page.getByTestId('run').click()
+      await send(page, prompt)
       await status(page, 'completed')
       await mobile.setOffline(false)
       await phone.getByRole('button', { name: '打开侧栏' }).click()

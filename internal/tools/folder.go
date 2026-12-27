@@ -140,6 +140,78 @@ func (e *Engine) listProject(ctx context.Context, s Scope, rel string) (Result, 
 	return Result{Text: string(data), Untrusted: true}, nil
 }
 
+// findProject walks the pinned project folder and returns relative paths whose
+// file or folder name contains the query (case-insensitive). It never reads
+// file contents, skips hidden and linked entries, and stays inside the project.
+func (e *Engine) findProject(ctx context.Context, s Scope, query string) (Result, error) {
+	needle := strings.ToLower(strings.TrimSpace(query))
+	dir, err := e.OpenFolder(*s.Workdir)
+	if err != nil {
+		return Result{}, err
+	}
+	defer dir.Close()
+	matches := []string{}
+	truncated := false
+	visited := 0
+	walkErr := fs.WalkDir(dir.FS(), ".", func(p string, entry fs.DirEntry, err error) error {
+		if cerr := ctx.Err(); cerr != nil {
+			return cerr
+		}
+		if err != nil {
+			if entry != nil && entry.IsDir() {
+				return fs.SkipDir
+			}
+			return nil
+		}
+		if p == "." {
+			return nil
+		}
+		if strings.HasPrefix(entry.Name(), ".") {
+			if entry.IsDir() {
+				return fs.SkipDir
+			}
+			return nil
+		}
+		if !entry.IsDir() && !entry.Type().IsRegular() {
+			return nil
+		}
+		if !folderPath(p) {
+			return nil
+		}
+		visited++
+		if visited > 20000 {
+			truncated = true
+			return fs.SkipAll
+		}
+		if strings.Contains(strings.ToLower(entry.Name()), needle) {
+			name := p
+			if entry.IsDir() {
+				name += "/"
+			}
+			matches = append(matches, name)
+			if len(matches) >= 200 {
+				truncated = true
+				return fs.SkipAll
+			}
+		}
+		return nil
+	})
+	if cerr := ctx.Err(); cerr != nil {
+		return Result{}, cerr
+	}
+	if walkErr != nil {
+		return Result{}, ErrDenied
+	}
+	if err := s.check(ctx); err != nil {
+		return Result{}, err
+	}
+	data, err := json.Marshal(map[string]any{"matches": matches, "truncated": truncated})
+	if err != nil || int64(len(data)) > e.cfg.MaxBytes {
+		return Result{}, ErrLimit
+	}
+	return Result{Text: string(data), Untrusted: true}, nil
+}
+
 // Walk one level at a time. Reject links even to siblings inside the grant,
 // and compare the opened directory with the entry seen before opening it.
 func (e *Engine) openFolder(id, rel string) (*os.Root, string, error) {

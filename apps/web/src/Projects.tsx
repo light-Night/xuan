@@ -23,7 +23,7 @@ function SavedProjects({ api, session, project, choose }: Props) {
     return () => { active = false }
   }, [api])
   return <>
-    <p className="hint">选择项目后，会话可读取该文件夹及其子目录。写入需另行授权。</p>
+    <p className="hint">选择项目后，默认启用该文件夹的读取与可用写入权限，写入等敏感操作执行前仍会逐次确认。</p>
     <ErrorNote message={error} />
     {!items && !error && <p className="pending"><LoaderCircle className="spin" />正在加载项目…</p>}
     {items?.length === 0 && <p className="hint">暂无可用项目。新建项目时可以添加 Mac 文件夹。</p>}
@@ -74,6 +74,7 @@ function NewProject({ api, session, choose }: Props) {
     setSaving(true)
     try {
       const project = await api<Project>('projects', 'POST', { name: name.trim(), root, path, binding: listing.binding })
+      window.dispatchEvent(new Event('xuan:projects-changed'))
       if (form.current) choose(project)
     } catch (e) {
       setError(errorText(e))

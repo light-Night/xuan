@@ -137,9 +137,29 @@ func (s Server) Public(web fs.FS) http.Handler {
 		if err := decode(r, &spec); err != nil {
 			return nil, err
 		}
-		return s.Agent.Plan(r.Context(), d, spec)
+		return s.Agent.Start(r.Context(), d, spec)
 	}))
 	mux.Handle("GET /api/tasks/{id}", endpoint(s.task))
+	mux.Handle("DELETE /api/tasks/{id}", endpoint(func(r *http.Request, d access.Device) (any, error) {
+		deleted, err := s.Agent.DeleteTasks(r.Context(), d, []string{r.PathValue("id")}, r.URL.Query().Get("thread") == "1")
+		return object{"deleted": deleted}, err
+	}))
+	mux.Handle("POST /api/tasks/delete", endpoint(func(r *http.Request, d access.Device) (any, error) {
+		var in struct {
+			IDs    []string `json:"ids"`
+			Thread *bool    `json:"thread"`
+		}
+		if err := decode(r, &in); err != nil {
+			return nil, err
+		}
+		includeThread := true
+		if in.Thread != nil {
+			includeThread = *in.Thread
+		}
+		deleted, err := s.Agent.DeleteTasks(r.Context(), d, in.IDs, includeThread)
+		return object{"deleted": deleted}, err
+	}))
+	mux.Handle("GET /api/stats/tokens", endpoint(s.tokenStats))
 	mux.Handle("GET /api/tasks/{id}/audit", endpoint(func(r *http.Request, d access.Device) (any, error) {
 		if _, err := s.task(r, d); err != nil {
 			return nil, err
@@ -180,6 +200,9 @@ func (s Server) Public(web fs.FS) http.Handler {
 	for _, pattern := range []string{"GET /api/memories", "POST /api/memories", "PUT /api/memories/{id}", "DELETE /api/memories/{id}"} {
 		mux.Handle(pattern, endpoint(s.memories))
 	}
+	for _, pattern := range []string{"GET /api/skills", "POST /api/skills", "PUT /api/skills/{id}", "DELETE /api/skills/{id}"} {
+		mux.Handle(pattern, endpoint(s.skills))
+	}
 	mux.Handle("GET /api/", http.NotFoundHandler())
 	static := http.FileServerFS(web)
 	mux.HandleFunc("GET /", func(w http.ResponseWriter, r *http.Request) {
@@ -195,7 +218,14 @@ func (s Server) session(r *http.Request, d access.Device) (any, error) {
 	for _, model := range cfg.Models {
 		local := model.Kind == providers.Ollama
 		if local || d.Has("cloud") {
-			models = append(models, object{"id": model.ID, "name": model.Name, "model": model.Model, "provider": model.Kind, "local": local})
+			ctxTokens := model.Capabilities.ContextTokens
+			if ctxTokens <= 0 {
+				ctxTokens = providers.DefaultContextTokens(model.Kind)
+			}
+			models = append(models, object{
+				"id": model.ID, "name": model.Name, "model": model.Model,
+				"provider": model.Kind, "local": local, "contextTokens": ctxTokens,
+			})
 		}
 	}
 	if d.Has("read") || d.Has("write") {
@@ -232,6 +262,25 @@ func (s Server) memories(r *http.Request, d access.Device) (any, error) {
 	return k.UpdateMemory(ctx, id, in.Text)
 }
 
+func (s Server) skills(r *http.Request, d access.Device) (any, error) {
+	ctx, id := r.Context(), r.PathValue("id")
+	switch r.Method {
+	case http.MethodGet:
+		rows, err := s.Agent.Skills(ctx, d)
+		return object{"skills": rows}, err
+	case http.MethodDelete:
+		return nil, s.Agent.DeleteSkill(ctx, d, id)
+	}
+	var in agent.SkillSpec
+	if err := decode(r, &in); err != nil {
+		return nil, err
+	}
+	if r.Method == http.MethodPost {
+		return s.Agent.CreateSkill(ctx, d, in)
+	}
+	return s.Agent.UpdateSkill(ctx, d, id, in)
+}
+
 func (s Server) task(r *http.Request, d access.Device) (any, error) {
 	t, err := s.Store.Get(r.Context(), r.PathValue("id"))
 	if err != nil || !agent.Visible(d, t) {
@@ -254,6 +303,53 @@ func (s Server) list(r *http.Request, d access.Device) (any, error) {
 		}
 	}
 	return object{"tasks": visible, "seq": seq}, nil
+}
+
+func parseTimeParam(raw string) (int64, error) {
+	if raw == "" {
+		return 0, nil
+	}
+	if ms, err := strconv.ParseInt(raw, 10, 64); err == nil {
+		if ms < 0 {
+			return 0, agent.ErrInvalid
+		}
+		return ms, nil
+	}
+	if t, err := time.Parse(time.RFC3339Nano, raw); err == nil {
+		return t.UTC().UnixMilli(), nil
+	}
+	return 0, agent.ErrInvalid
+}
+
+func (s Server) tokenStats(r *http.Request, d access.Device) (any, error) {
+	if !d.Has("chat") {
+		return nil, agent.ErrDenied
+	}
+	q := r.URL.Query()
+	fromMs, err := parseTimeParam(q.Get("from"))
+	if err != nil {
+		return nil, err
+	}
+	toMs, err := parseTimeParam(q.Get("to"))
+	if err != nil {
+		return nil, err
+	}
+	if fromMs > 0 && toMs > 0 && fromMs > toMs {
+		return nil, agent.ErrInvalid
+	}
+	tzOffset := 0
+	if raw := q.Get("tzOffset"); raw != "" {
+		tzOffset, err = strconv.Atoi(raw)
+		if err != nil {
+			return nil, agent.ErrInvalid
+		}
+	}
+	return s.Store.TokenStats(r.Context(), store.UsageQuery{
+		FromMs:          fromMs,
+		ToMs:            toMs,
+		ModelID:         q.Get("model"),
+		TZOffsetMinutes: tzOffset,
+	})
 }
 
 func (s Server) events(w http.ResponseWriter, r *http.Request) {
@@ -297,15 +393,20 @@ func (s Server) events(w http.ResponseWriter, r *http.Request) {
 			if event.Task != nil {
 				visible[event.TaskID] = agent.Visible(d, *event.Task)
 				s.Agent.AttachApproval(d, event.Task)
+			} else if event.Type == "deleted" {
+				delete(visible, event.TaskID)
 			} else if _, ok := visible[event.TaskID]; !ok {
 				// The cursor can resume in the middle of a stream.
 				t, err := s.Store.Get(r.Context(), event.TaskID)
 				if err != nil {
+					if errors.Is(err, sql.ErrNoRows) {
+						continue
+					}
 					return
 				}
 				visible[event.TaskID] = agent.Visible(d, t)
 			}
-			if !visible[event.TaskID] {
+			if event.Type != "deleted" && !visible[event.TaskID] {
 				continue
 			}
 			data, err := json.Marshal(event)

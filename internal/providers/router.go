@@ -18,15 +18,27 @@ type Router struct {
 	client    *http.Client
 }
 
+const (
+	DefaultLocalContextTokens = 262144
+	DefaultCloudContextTokens = 128000
+)
+
+func DefaultContextTokens(kind Kind) int {
+	if kind == Ollama {
+		return DefaultLocalContextTokens
+	}
+	return DefaultCloudContextTokens
+}
+
 func LocalEndpoint(model string) Endpoint {
 	return Endpoint{ID: model, Name: model, Kind: Ollama, Model: model,
-		BaseURL: "http://127.0.0.1:11434", Capabilities: defaults()}
+		BaseURL: "http://127.0.0.1:11434", Capabilities: defaultCapabilities(Ollama)}
 }
 
 // Zero-valued metadata selects the baseline supported by the configured
 // models. Set explicit per-model limits for smaller or text-only models.
-func defaults() Capabilities {
-	return Capabilities{Streaming: true, Cancellation: true, Tools: true, ContextTokens: 8192}
+func defaultCapabilities(kind Kind) Capabilities {
+	return Capabilities{Streaming: true, Cancellation: true, Tools: true, ContextTokens: DefaultContextTokens(kind)}
 }
 
 // New takes a snapshot. Order gives priority for automatic selection.
@@ -40,7 +52,7 @@ func New(endpoints []Endpoint, keys KeyStore) (*Router, error) {
 		e := &models[i]
 		e.BaseURL = strings.TrimRight(e.BaseURL, "/")
 		if e.Capabilities == (Capabilities{}) {
-			e.Capabilities = defaults()
+			e.Capabilities = defaultCapabilities(e.Kind)
 		}
 		if seen[e.ID] || !validEndpoint(*e) {
 			return nil, ErrConfig
@@ -148,4 +160,19 @@ func (r *Router) Route(req Request) (Selection, error) {
 		return s, nil
 	}
 	return Selection{}, failure
+}
+
+// MaxContextTokens returns the context window of the candidate endpoint so
+// callers can compact older tool outputs before hitting ErrCapabilities.
+func (r *Router) MaxContextTokens(modelID string, localOnly bool) int {
+	for _, e := range r.endpoints {
+		if modelID != "" && modelID != e.ID {
+			continue
+		}
+		if localOnly && e.Kind != Ollama {
+			continue
+		}
+		return e.Capabilities.ContextTokens
+	}
+	return 0
 }

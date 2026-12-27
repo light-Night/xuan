@@ -274,3 +274,65 @@ func TestInvalidStreamsNeverEmitTools(t *testing.T) {
 		}
 	}
 }
+
+func TestTokenUsageExtractionAllProviders(t *testing.T) {
+	for _, tc := range []struct {
+		kind                               Kind
+		stream                             string
+		wantPrompt, wantComp, wantTotal    int
+		expectStreamOptionsInRequestBody   bool
+	}{
+		{
+			kind: Ollama,
+			stream: `{"message":{"content":"hi"},"done":false}
+{"done":true,"prompt_eval_count":120,"eval_count":35}` + "\n",
+			wantPrompt: 120, wantComp: 35, wantTotal: 155,
+		},
+		{
+			kind: OpenAI,
+			stream: "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n" +
+				"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":200,\"completion_tokens\":50,\"total_tokens\":250}}\n\n" +
+				"data: [DONE]\n\n",
+			wantPrompt: 200, wantComp: 50, wantTotal: 250,
+			expectStreamOptionsInRequestBody: true,
+		},
+		{
+			kind: Anthropic,
+			stream: "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":300,\"cache_read_input_tokens\":40,\"output_tokens\":1}}}\n\n" +
+				"data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}\n\n" +
+				"data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":60}}\n\n" +
+				"data: {\"type\":\"message_stop\"}\n\n",
+			wantPrompt: 340, wantComp: 60, wantTotal: 400,
+		},
+		{
+			kind: Gemini,
+			stream: "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"hi\"}]}}],\"usageMetadata\":{\"promptTokenCount\":90,\"candidatesTokenCount\":10,\"totalTokenCount\":100}}\n\n" +
+				"data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"!\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":90,\"candidatesTokenCount\":25,\"thoughtsTokenCount\":5,\"totalTokenCount\":120}}\n\n",
+			wantPrompt: 90, wantComp: 30, wantTotal: 120,
+		},
+	} {
+		t.Run(string(tc.kind), func(t *testing.T) {
+			r := mockRouter(t, tc.kind, func(w http.ResponseWriter, req *http.Request) {
+				body, _ := io.ReadAll(req.Body)
+				if tc.expectStreamOptionsInRequestBody && !strings.Contains(string(body), `"include_usage":true`) {
+					t.Errorf("missing stream_options.include_usage: %s", body)
+				}
+				fmt.Fprint(w, tc.stream)
+			})
+			var got *Usage
+			err := r.Stream(t.Context(), chat(), func(d Delta) error {
+				if d.Usage != nil {
+					u := *d.Usage
+					got = &u
+				}
+				return nil
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got == nil || got.PromptTokens != tc.wantPrompt || got.CompletionTokens != tc.wantComp || got.TotalTokens != tc.wantTotal {
+				t.Fatalf("got usage %+v, want prompt=%d comp=%d total=%d", got, tc.wantPrompt, tc.wantComp, tc.wantTotal)
+			}
+		})
+	}
+}

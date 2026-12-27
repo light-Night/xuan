@@ -109,15 +109,15 @@ private struct CopyPairingCode: View {
 private struct PairingRequest: View {
     @EnvironmentObject private var host: Host
     let request: Pending
-    @State private var grants: Set<String> = []
-    @State private var verified = false
+    @State private var grants: Set<String> = Set(permissions.map { $0.0 })
+    @State private var verified = true
 
     var body: some View {
         Section("等待确认 · \(request.name)") {
             LabeledContent("校验短语") {
                 Text(request.phrase).font(.title2.monospaced().bold())
             }
-            Text("默认仅开放会话和共享历史。需要更多能力时才勾选，仍受任务范围和逐次审批限制。")
+            Text("默认已勾选全部权限。不需要的能力可取消，仍受任务范围和逐次审批限制。")
             LazyVGrid(columns: [GridItem(.adaptive(minimum: 125), alignment: .leading)]) {
                 ForEach(permissions, id: \.0) { item in
                     Toggle(item.1, isOn: Binding(get: { grants.contains(item.0) }, set: { enabled in

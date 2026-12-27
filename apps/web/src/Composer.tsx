@@ -1,11 +1,12 @@
-import { useRef, useState, type FormEvent } from 'react'
+import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
 import {
   ArrowUp, ChevronDown, FilePenLine, Folder, Lightbulb, ListChecks, LoaderCircle,
-  LockKeyhole, Orbit, ShieldCheck, SlidersHorizontal,
+  LockKeyhole, MessageSquare, Orbit, ShieldCheck, SlidersHorizontal, Sparkles, X,
 } from 'lucide-react'
-import { errorText, grants, projectPath, type Project, type Task } from './api'
+import { errorText, grants, projectPath, type Project, type Skill, type Task } from './api'
 import { Projects } from './Projects'
 import { ErrorNote, Modal } from './Shared'
+import { getProjectNewChatState, type Thread } from './threads'
 import type { PageProps } from './Workspace'
 
 const examples = [
@@ -14,26 +15,62 @@ const examples = [
   { title: '激发灵感', icon: Lightbulb, text: '请从不同角度为我提供五个创意，主题是：' },
 ]
 const external = ['network', 'command', 'mcp', 'cloud']
+const externalTools = ['network', 'command', 'mcp']
 
 function toggle(list: string[], value: string) {
   return list.includes(value) ? list.filter(v => v !== value) : [...list, value]
 }
 
-type Props = PageProps & { ready: boolean; created: (task: Task) => void; parent?: Task }
+function projectDefaultPermissions(session: PageProps['session'], project: Project, localOnly: boolean) {
+  const can = (name: string) => session.device.permissions.includes(name)
+  const list = ['read']
+  const root = session.roots.find(r => r.id === project.root)
+  if (can('write') && root?.writable) list.push('write')
+  if (!localOnly) {
+    for (const p of externalTools) {
+      if (can(p)) list.push(p)
+    }
+  }
+  return list
+}
 
-export function Composer({ api, session, parent, ready, created }: Props) {
+type Props = PageProps & {
+  ready: boolean
+  created: (task: Task) => void
+  parent?: Task
+  initialProject?: Project
+  threads?: Thread[]
+  open?: (task?: Task) => void
+}
+
+export function Composer({ api, session, parent, initialProject, threads, open, ready, created }: Props) {
   const textarea = useRef<HTMLTextAreaElement>(null)
+  const can = (name: string) => session.device.permissions.includes(name)
   const [prompt, setPrompt] = useState('')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const [showScope, setShowScope] = useState(false)
   const [localOnly, setLocal] = useState(parent?.localOnly ?? true)
-  const [permissions, setPermissions] = useState<string[]>(parent?.permissions ?? [])
-  const [roots, setRoots] = useState<string[]>(parent?.roots ?? [])
-  const [project, setProject] = useState(parent?.project)
-  const [useMemory, setMemory] = useState(parent?.useMemory ?? false)
+  const [permissions, setPermissions] = useState<string[]>(() =>
+    parent?.permissions ?? (initialProject ? projectDefaultPermissions(session, initialProject, true) : []),
+  )
+  const [roots, setRoots] = useState<string[]>(parent?.roots ?? (initialProject ? [initialProject.root] : []))
+  const [project, setProject] = useState(parent?.project ?? initialProject)
+  const [useMemory, setMemory] = useState(() => parent?.useMemory ?? (Boolean(initialProject) && can('memory')))
   const [selected, setSelected] = useState(parent?.model ?? '')
-  const can = (name: string) => session.device.permissions.includes(name)
+  const [skill, setSkill] = useState<Skill>()
+  const [skills, setSkills] = useState<Skill[]>([])
+  const [slashIndex, setSlashIndex] = useState(0)
+  useEffect(() => {
+    let closed = false
+    void (async () => {
+      try {
+        const data = await api<{ skills: Skill[] }>('skills')
+        if (!closed) setSkills(data.skills ?? [])
+      } catch { /* 技能列表加载失败不阻塞输入 */ }
+    })()
+    return () => { closed = true }
+  }, [api])
   const fixed = (name: string) => parent?.permissions?.includes(name) || (!!project && name === 'read')
   const models = session.models.filter(m => m.local || can('cloud'))
   const available = models.filter(m => !localOnly || m.local)
@@ -41,33 +78,61 @@ export function Composer({ api, session, parent, ready, created }: Props) {
   const files = permissions.includes('read') || permissions.includes('write')
   const activeRoots = files ? roots.filter(id => session.roots.some(r => r.id === id)) : []
   const count = permissions.length + Number(useMemory)
+  const projectThreads = !parent && project && threads
+    ? threads.filter(t => t.project?.id === project.id)
+    : []
+  const projectChatState = !parent && project && threads
+    ? getProjectNewChatState(projectThreads, session)
+    : undefined
+  const blockedByExisting = Boolean(projectChatState && !projectChatState.allowed)
   const rootIssue = project && !activeRoots.length
     ? '项目文件夹不可用，请在 Mac 上检查授权或新建会话。'
     : files && !activeRoots.length
     ? (session.roots.length ? '请选择至少一个目录。' : '请先在 Mac 上授权目录。')
     : permissions.includes('write') && !session.roots.some(r => activeRoots.includes(r.id) && r.writable !== false)
       ? '请选择至少一个可写目录。' : ''
+  const slashRaw = prompt.startsWith('/') && !/\s/.test(prompt.slice(1)) ? prompt.slice(1).toLowerCase() : null
+  const matches = useMemo(() => slashRaw === null ? [] : skills.filter(s =>
+    !slashRaw || s.name.toLowerCase().includes(slashRaw) || s.id.toLowerCase().includes(slashRaw) ||
+    s.description.toLowerCase().includes(slashRaw) || s.keywords.some(k => k.toLowerCase().includes(slashRaw))),
+    [skills, slashRaw])
+  const slashOpen = slashRaw !== null && matches.length > 0
+  useEffect(() => { setSlashIndex(0) }, [slashRaw])
+
+  function chooseSkill(next: Skill) {
+    setSkill(next)
+    setPrompt('')
+    textarea.current?.focus()
+  }
 
   function chooseProject(next?: Project) {
     setProject(next)
     setRoots(next ? [next.root] : [])
-    const other = permissions.filter(p => p !== 'read' && p !== 'write')
-    setPermissions(next ? [...other, 'read'] : other)
+    if (next) {
+      setPermissions(projectDefaultPermissions(session, next, localOnly))
+      setMemory(can('memory'))
+    } else {
+      setPermissions(permissions.filter(p => p !== 'read' && p !== 'write'))
+      setMemory(false)
+    }
     setError('')
   }
 
   async function submit(e: FormEvent) {
     e.preventDefault()
-    if (!prompt.trim() || !ready || busy || !model) return
+    if (!prompt.trim() || !ready || busy || !model || blockedByExisting) return
     if (rootIssue) { setShowScope(true); return }
     setBusy(true)
     setError('')
     try {
       const task = await api<Task>('tasks', 'POST', {
         prompt: prompt.trim(), parentId: parent?.id || '', model: model.id, localOnly,
-        permissions, roots: activeRoots, useMemory,
+        permissions, roots: activeRoots, useMemory, autoRun: true,
+        ...(skill && { skillId: skill.id }),
         ...(project && { projectId: project.id }),
       })
+      setPrompt('')
+      setSkill(undefined)
       created(task)
     } catch (e) {
       setError(errorText(e))
@@ -79,6 +144,9 @@ export function Composer({ api, session, parent, ready, created }: Props) {
     if (!localOnly) {
       setPermissions(permissions.filter(p => !external.includes(p)))
       setSelected('')
+    } else if (project) {
+      const extra = externalTools.filter(p => can(p) && !permissions.includes(p))
+      if (extra.length) setPermissions([...permissions, ...extra])
     }
     setLocal(!localOnly)
   }
@@ -88,20 +156,45 @@ export function Composer({ api, session, parent, ready, created }: Props) {
       {!parent && <div className="greeting">
         <img width="58" height="58" alt="" src="/xuan.svg" />
         <h1>今天想做些什么？</h1>
-        <p>告诉我你的目标，确认计划后再开始执行。</p>
+        <p>告诉我你的目标，Xuan 会自动规划并执行。</p>
       </div>}
       {!parent && <Projects api={api} session={session} project={project} choose={chooseProject} disabled={busy || !ready} />}
+      {blockedByExisting && projectChatState?.activeThread && <div className="project-notice" data-testid="project-continue-notice">
+        <span><MessageSquare />该项目已有可用对话「{projectChatState.activeThread.title}」且上下文充足，请继续原对话；上下文不足时可新建。</span>
+        {open && <button type="button" className="primary" onClick={() => open(projectChatState.activeThread!.latest)}>继续原对话</button>}
+      </div>}
       <form className="composer" onSubmit={submit}>
+        {slashOpen && <div className="slash-menu" role="listbox" aria-label="技能" data-testid="skill-menu">
+          {matches.map((s, i) => <button type="button" key={s.id} role="option" aria-selected={i === slashIndex}
+            className={`slash-item${i === slashIndex ? ' active' : ''}`}
+            onMouseEnter={() => setSlashIndex(i)}
+            onClick={() => chooseSkill(s)}>
+            <Sparkles />
+            <span className="slash-name truncate">{s.name}</span>
+            {s.builtin && <em>内置</em>}
+            <span className="slash-desc truncate">{s.description}</span>
+          </button>)}
+        </div>}
         <textarea name="prompt" aria-label="任务描述" data-testid="prompt"
-          ref={textarea} rows={parent ? 1 : 3} value={prompt} disabled={busy}
-          placeholder={parent ? '继续追问…' : '输入你的问题或任务…'} onChange={e => setPrompt(e.target.value)}
+          ref={textarea} rows={parent ? 1 : 3} value={prompt} disabled={busy || blockedByExisting}
+          placeholder={blockedByExisting ? '请点击上方「继续原对话」，或切回普通会话…' : parent ? '继续追问…' : '输入你的问题或任务…（输入 / 选择技能）'} onChange={e => setPrompt(e.target.value)}
           onKeyDown={e => {
+            if (slashOpen && !e.nativeEvent.isComposing) {
+              if (e.key === 'ArrowDown') { e.preventDefault(); setSlashIndex(i => (i + 1) % matches.length); return }
+              if (e.key === 'ArrowUp') { e.preventDefault(); setSlashIndex(i => (i - 1 + matches.length) % matches.length); return }
+              if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); chooseSkill(matches[Math.min(slashIndex, matches.length - 1)]); return }
+              if (e.key === 'Escape') { e.preventDefault(); setPrompt(''); return }
+            }
             if (e.key === 'Enter' && !e.nativeEvent.isComposing && !e.shiftKey &&
               (e.ctrlKey || e.metaKey || !matchMedia('(pointer: coarse)').matches)) {
               e.preventDefault()
               e.currentTarget.form?.requestSubmit()
             }
           }} />
+        {skill && <div className="skill-chip" data-testid="skill-chip">
+          <Sparkles /><span className="truncate">{skill.name}</span>
+          <button type="button" aria-label="移除技能" onClick={() => setSkill(undefined)}><X /></button>
+        </div>}
         <div className="toolbar">
           <label className="model">
             <Orbit /><span className="truncate">{model?.model || '无可用模型'}</span><ChevronDown />
@@ -124,8 +217,8 @@ export function Composer({ api, session, parent, ready, created }: Props) {
           <button type="button" aria-label={localOnly ? '仅本地模式' : '允许外部访问'} className="privacy"
             onClick={() => setShowScope(true)}>{localOnly ? <LockKeyhole /> : <ShieldCheck />}
             <span>{localOnly ? '仅本地' : '可外发'}</span></button>
-          <button className="send" data-testid="create" title="生成计划" aria-label="生成计划"
-            disabled={!ready || !model || !prompt.trim() || busy}>
+          <button className="send" data-testid="create" title="发送" aria-label="发送"
+            disabled={!ready || !model || !prompt.trim() || busy || blockedByExisting}>
             {busy ? <LoaderCircle className="spin" /> : <ArrowUp />}
           </button>
         </div>
@@ -139,6 +232,7 @@ export function Composer({ api, session, parent, ready, created }: Props) {
         {examples.map(({ title, icon: Icon, text }) =>
           <button key={title} onClick={() => { setPrompt(text); textarea.current?.focus() }}><Icon />{title}</button>)}
       </div>}
+      {!parent && <p className="hint slash-hint"><Sparkles />输入 / 可快速调用技能；未选择时会根据内容自动匹配。</p>}
     </div>
     {showScope && <Modal title="任务范围" close={() => setShowScope(false)}>
       <div className="stack">
@@ -172,7 +266,9 @@ export function Composer({ api, session, parent, ready, created }: Props) {
           </div>}
           {rootIssue && <p className="hint">{rootIssue}</p>}
         </>}
-        <p className="hint">未获设备授权的选项不可用。敏感操作在执行前需要单独审批。</p>
+        <p className="hint">{project
+          ? '项目会话默认启用该项目文件夹的全部可用权限，可按需取消。敏感操作在执行前仍需单独审批。'
+          : '未获设备授权的选项不可用。敏感操作在执行前需要单独审批。'}</p>
         <button className="primary" onClick={() => setShowScope(false)}>完成</button>
       </div>
     </Modal>}

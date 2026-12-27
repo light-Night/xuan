@@ -78,9 +78,10 @@ func payload(e Endpoint, req Request) (string, []byte, error) {
 		body["options"] = object{"num_ctx": e.Capabilities.ContextTokens}
 	case OpenAI:
 		path = "/chat/completions"
+		body["stream_options"] = object{"include_usage": true}
 	case Anthropic:
 		path = "/messages"
-		body["max_tokens"] = min(4096, e.Capabilities.ContextTokens)
+		body["max_tokens"] = min(8192, e.Capabilities.ContextTokens)
 		if len(system) > 0 {
 			body["system"] = strings.Join(system, "\n\n")
 		}

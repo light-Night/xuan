@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"xuan/internal/access"
 	"xuan/internal/providers"
@@ -88,6 +89,9 @@ func TestProjectScopeHistoryRetrievalAndRebinding(t *testing.T) {
 	req, err := c.prepare(&job{ctx: ctx, policy: c.policy, workdir: &f}, &task)
 	if err != nil || len(task.Citations) != 1 || task.Citations[0].Text != "keyword inside" {
 		t.Fatal(task.Citations, err)
+	}
+	if !strings.Contains(req.Messages[0].Content, time.Now().Format("2006-01-02")) {
+		t.Fatal("system prompt missing current date:", req.Messages[0].Content)
 	}
 	data, _ := json.Marshal(req.Messages)
 	if !strings.Contains(string(data), "[a.md ¶1]") || strings.Contains(string(data), "notes/a.md") || strings.Contains(string(data), "outside") {

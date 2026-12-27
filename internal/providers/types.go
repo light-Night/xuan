@@ -121,9 +121,16 @@ type Selection struct {
 	ApprovalDigest string   `json:"-"` // nonempty iff cloud transfer needs consent
 }
 
+type Usage struct {
+	PromptTokens     int `json:"promptTokens"`
+	CompletionTokens int `json:"completionTokens"`
+	TotalTokens      int `json:"totalTokens"`
+}
+
 type Delta struct {
 	Text     string
 	ToolCall *ToolCall // complete call only; never executed by this package
+	Usage    *Usage    // emitted at stream completion when reported by the model
 }
 
 // Emit runs synchronously. Returning an error aborts the stream.

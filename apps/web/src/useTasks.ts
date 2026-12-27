@@ -2,6 +2,9 @@ import { useEffect, useState } from 'react'
 import type { Client, Session, Snapshot, StreamEvent, Task } from './api'
 
 export function applyEvent(tasks: Task[], event: StreamEvent): Task[] {
+  if (event.type === 'deleted') {
+    return tasks.filter(task => task.id !== event.taskId)
+  }
   const index = tasks.findIndex(task => task.id === event.taskId)
   if (index < 0) return event.type === 'task' ? [event.task, ...tasks] : tasks
   const result = tasks.slice()
@@ -72,5 +75,10 @@ export function useTasks(api: Client, refresh: (session: Session) => void) {
   function addTask(task: Task) {
     setTasks(current => current.some(t => t.id === task.id) ? current : [task, ...current])
   }
-  return { tasks, connection, addTask }
+  function removeTasks(ids: string[]) {
+    if (!ids.length) return
+    const removed = new Set(ids)
+    setTasks(current => current.filter(t => !removed.has(t.id)))
+  }
+  return { tasks, connection, addTask, removeTasks }
 }

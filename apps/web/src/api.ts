@@ -1,5 +1,5 @@
 export type Device = { id: string; name: string; permissions: string[] }
-export type Model = { id: string; name: string; provider: string; model: string; local: boolean }
+export type Model = { id: string; name: string; provider: string; model: string; local: boolean; contextTokens?: number }
 export type Session = {
   device: Device
   csrf: string
@@ -14,10 +14,33 @@ export function projectPath(session: Session, project: Project) {
 }
 export type Citation = { root: string; path: string; paragraph: number; text: string }
 export type Memory = { id: string; text: string }
+export type Skill = {
+  id: string
+  name: string
+  description: string
+  keywords: string[]
+  instructions: string
+  scaffold?: string
+  builtin: boolean
+}
 export type Audit = { seq: number; at: string; type: string; summary: string }
 export type Approval = { id: string; kind: string; summary: string; detail: string; expiresAt: string }
 export type Pairing = { id: string; phrase: string; expiresAt: string }
 export type Status = 'planned' | 'running' | 'waiting' | 'completed' | 'failed' | 'stopped' | 'interrupted'
+export type PlanStepStatus = 'pending' | 'running' | 'waiting' | 'completed' | 'failed' | 'stopped'
+export type PlanStep = {
+  id: string
+  title: string
+  status: PlanStepStatus
+  detail?: string
+}
+export type TokenUsage = {
+  promptTokens: number
+  completionTokens: number
+  totalTokens: number
+  contextTokens?: number
+  estimated?: boolean
+}
 export type TaskSpec = {
   prompt: string
   parentId: string
@@ -31,7 +54,9 @@ export type Task = TaskSpec & {
   id: string
   project?: Project
   deviceId: string
+  skill?: Skill
   steps: string[]
+  plan?: PlanStep[]
   status: Status
   reason: string
   answer: string
@@ -40,12 +65,52 @@ export type Task = TaskSpec & {
   updatedAt: string
   citations: Citation[]
   approval: Approval | null
+  usage?: TokenUsage
 }
 export type Snapshot = { tasks: Task[]; seq: number }
 export type StreamEvent = { seq: number; taskId: string } & (
   | { type: 'task'; task: Task }
   | { type: 'delta'; text: string }
+  | { type: 'deleted' }
 )
+export type UsageSummary = {
+  promptTokens: number
+  completionTokens: number
+  totalTokens: number
+  requests: number
+  estimatedRequests: number
+}
+export type ModelUsage = {
+  modelId: string
+  modelName: string
+  model: string
+  provider: string
+  local: boolean
+  promptTokens: number
+  completionTokens: number
+  totalTokens: number
+  requests: number
+}
+export type DailyUsage = {
+  date: string
+  promptTokens: number
+  completionTokens: number
+  totalTokens: number
+  requests: number
+}
+export type UsageModel = {
+  modelId: string
+  modelName: string
+  model: string
+  provider: string
+  local: boolean
+}
+export type TokenStats = {
+  summary: UsageSummary
+  byModel: ModelUsage[]
+  daily: DailyUsage[]
+  models: UsageModel[]
+}
 
 export const statuses: Record<Status, string> = {
   planned: '待执行', running: '执行中', waiting: '待审批', completed: '已完成',
@@ -137,3 +202,10 @@ export const taskPath = (id: string) => `tasks/${encodeURIComponent(id)}`
 export const formatTime = (at: string) => new Date(at).toLocaleString('zh-CN', {
   month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', second: '2-digit',
 })
+export const formatTokens = (n: number) => Math.max(0, Math.round(n)).toLocaleString('zh-CN')
+export function formatCompactTokens(n: number) {
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(n >= 10_000_000 ? 0 : 1)}M`
+  if (n >= 10_000) return `${(n / 1_000).toFixed(0)}k`
+  if (n >= 1_000) return `${(n / 1_000).toFixed(1)}k`
+  return String(Math.max(0, Math.round(n)))
+}

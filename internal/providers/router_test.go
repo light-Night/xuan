@@ -92,7 +92,9 @@ func TestCapabilityRouting(t *testing.T) {
 		{Request{Tools: []Tool{{Name: "tool"}}}, "remote", nil},
 		{Request{Tools: []Tool{{Name: "tool"}}, LocalOnly: true}, "", ErrCapabilities},
 		{Request{Tools: []Tool{{Name: "tool"}}, ModelID: "local"}, "", ErrCapabilities},
-		{Request{ContextTokens: 8193}, "", ErrCapabilities},
+		{Request{ContextTokens: DefaultLocalContextTokens + 1, LocalOnly: true}, "", ErrCapabilities},
+		{Request{ContextTokens: DefaultCloudContextTokens + 1}, "local", nil},
+		{Request{ContextTokens: DefaultLocalContextTokens + 1}, "", ErrCapabilities},
 		{Request{ContextTokens: -1}, "", ErrRequest},
 	} {
 		got, err := r.Route(test.req)

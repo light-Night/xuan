@@ -274,3 +274,113 @@ func TestStopCancelsModel(t *testing.T) {
 		t.Fatal("upstream model not canceled")
 	}
 }
+
+func TestStartAutoRunPlansAndExecutesDirectly(t *testing.T) {
+	var calls atomic.Int32
+	mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.Copy(io.Discard, r.Body)
+		switch calls.Add(1) {
+		case 1:
+			io.WriteString(w, `{"done":true,"message":{"tool_calls":[{"function":{"name":"read","arguments":{"root":"notes","path":"doc.md"}}}]}}`+"\n")
+		case 2:
+			io.WriteString(w, `{"done":true,"message":{"content":"已阅读文档并整理完成。"}}`+"\n")
+		default:
+			t.Error("unexpected model request")
+		}
+	}))
+	defer mock.Close()
+	c, d := controller(t)
+	ctx := t.Context()
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "doc.md"), []byte("hello world"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := c.Config()
+	cfg.Roots = []Root{{ID: "notes", Path: root}}
+	cfg.Models = []providers.Endpoint{{ID: "local", Kind: providers.Ollama, Model: "mock", BaseURL: mock.URL}}
+	if err := c.Configure(ctx, cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	// Default AutoRun=false stays in planned state for backward compatibility.
+	planned, err := c.Start(ctx, d, Spec{Prompt: "compat", LocalOnly: true})
+	if err != nil || planned.Status != "planned" || len(planned.Plan) < 2 {
+		t.Fatalf("unexpected planned task: %+v %v", planned, err)
+	}
+
+	// AutoRun=true starts execution immediately without requiring Run().
+	started, err := c.Start(ctx, d, Spec{
+		Prompt: "read doc", LocalOnly: true, Permissions: []string{"read"}, Roots: []string{"notes"}, AutoRun: true,
+	})
+	if err != nil || started.Status != "running" {
+		t.Fatalf("expected immediate running task, got %+v %v", started, err)
+	}
+	done := waitStatus(t, c, d, started.ID, "completed")
+	if done.Answer != "已阅读文档并整理完成。" || calls.Load() != 2 {
+		t.Fatalf("unexpected answer/calls: %q %d", done.Answer, calls.Load())
+	}
+	var sawRead bool
+	for _, step := range done.Plan {
+		if step.Status != "completed" {
+			t.Fatalf("expected all plan steps completed, got %+v", done.Plan)
+		}
+		if step.Title == "读取文件内容" {
+			sawRead = true
+		}
+	}
+	if !sawRead {
+		t.Fatalf("expected tool plan step recorded, got %+v", done.Plan)
+	}
+}
+
+func TestLargeToolHistoryCompactsWithinContextBudget(t *testing.T) {
+	var calls atomic.Int32
+	var sawCompacted atomic.Bool
+	mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		if strings.Contains(string(body), "earlier content compacted") {
+			sawCompacted.Store(true)
+		}
+		switch calls.Add(1) {
+		case 1:
+			io.WriteString(w, `{"done":true,"message":{"tool_calls":[{"function":{"name":"read","arguments":{"root":"notes","path":"large1.md"}}}]}}`+"\n")
+		case 2:
+			io.WriteString(w, `{"done":true,"message":{"tool_calls":[{"function":{"name":"read","arguments":{"root":"notes","path":"large2.md"}}}]}}`+"\n")
+		case 3:
+			io.WriteString(w, `{"done":true,"message":{"content":"已综合两份大文档完成整理。"}}`+"\n")
+		default:
+			t.Error("unexpected model request")
+		}
+	}))
+	defer mock.Close()
+	c, d := controller(t)
+	ctx := t.Context()
+	root := t.TempDir()
+	chunk := strings.Repeat("这是一段较长的中文模板内容用于测试上下文自动压缩。", 120)
+	if err := os.WriteFile(filepath.Join(root, "large1.md"), []byte(chunk), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "large2.md"), []byte(chunk), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := c.Config()
+	cfg.Roots = []Root{{ID: "notes", Path: root}}
+	cfg.Models = []providers.Endpoint{{
+		ID: "local", Kind: providers.Ollama, Model: "mock", BaseURL: mock.URL,
+		Capabilities: providers.Capabilities{Streaming: true, Cancellation: true, Tools: true, ContextTokens: 3500},
+	}}
+	if err := c.Configure(ctx, cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	started, err := c.Start(ctx, d, Spec{
+		Prompt: "阅读两份大文档并总结", LocalOnly: true, Permissions: []string{"read"}, Roots: []string{"notes"}, AutoRun: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := waitStatus(t, c, d, started.ID, "completed")
+	if done.Answer != "已综合两份大文档完成整理。" || calls.Load() != 3 || !sawCompacted.Load() {
+		t.Fatalf("expected compacted completion, got answer=%q calls=%d compacted=%v", done.Answer, calls.Load(), sawCompacted.Load())
+	}
+}

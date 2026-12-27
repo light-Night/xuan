@@ -18,8 +18,30 @@ type output struct {
 	tools   []Tool
 	turn    int
 	calls   map[int]*ToolCall
+	usage   *Usage
 	key     string
 	pending string
+}
+
+func (o *output) recordUsage(prompt, completion, total int) {
+	if prompt <= 0 && completion <= 0 && total <= 0 {
+		return
+	}
+	if o.usage == nil {
+		o.usage = &Usage{}
+	}
+	if prompt > 0 {
+		o.usage.PromptTokens = prompt
+	}
+	if completion > 0 {
+		o.usage.CompletionTokens = completion
+	}
+	sum := o.usage.PromptTokens + o.usage.CompletionTokens
+	if total > sum {
+		o.usage.TotalTokens = total
+	} else {
+		o.usage.TotalTokens = sum
+	}
 }
 
 func (o *output) begin(index int, call ToolCall) error {
@@ -94,6 +116,15 @@ func (o *output) finish(ctx context.Context) error {
 			return err
 		}
 	}
+	if o.usage != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		u := *o.usage
+		if err := o.emit(Delta{Usage: &u}); err != nil {
+			return err
+		}
+	}
 	return ctx.Err()
 }
 
@@ -113,10 +144,12 @@ func (o *output) consume(kind Kind, data []byte) (bool, error) {
 
 func (o *output) ollama(data []byte) (bool, error) {
 	var frame struct {
-		Error      string
-		Done       bool
-		DoneReason string `json:"done_reason"`
-		Message    struct {
+		Error           string
+		Done            bool
+		DoneReason      string `json:"done_reason"`
+		PromptEvalCount int    `json:"prompt_eval_count"`
+		EvalCount       int    `json:"eval_count"`
+		Message         struct {
 			Content string
 			Calls   []struct {
 				ID       string
@@ -133,6 +166,7 @@ func (o *output) ollama(data []byte) (bool, error) {
 	if frame.Error != "" || frame.DoneReason == "length" {
 		return false, ErrUpstream
 	}
+	o.recordUsage(frame.PromptEvalCount, frame.EvalCount, 0)
 	for _, part := range frame.Message.Calls {
 		call := ToolCall{ID: part.ID, Name: part.Function.Name, Arguments: part.Function.Arguments}
 		// Accept a single JSON-encoded object as well as native Ollama
@@ -157,6 +191,11 @@ func (o *output) openAI(data []byte) (bool, error) {
 	}
 	var frame struct {
 		Error   json.RawMessage
+		Usage   *struct {
+			PromptTokens     int `json:"prompt_tokens"`
+			CompletionTokens int `json:"completion_tokens"`
+			TotalTokens      int `json:"total_tokens"`
+		} `json:"usage"`
 		Choices []struct {
 			Index        int
 			FinishReason string `json:"finish_reason"`
@@ -175,6 +214,9 @@ func (o *output) openAI(data []byte) (bool, error) {
 	}
 	if frame.Error != nil && string(frame.Error) != "null" {
 		return false, ErrUpstream
+	}
+	if u := frame.Usage; u != nil {
+		o.recordUsage(u.PromptTokens, u.CompletionTokens, u.TotalTokens)
 	}
 	for _, choice := range frame.Choices {
 		if choice.Index != 0 {
@@ -207,8 +249,20 @@ func (o *output) openAI(data []byte) (bool, error) {
 
 func (o *output) anthropic(data []byte) (bool, error) {
 	var frame struct {
-		Type  string
-		Index int
+		Type    string
+		Index   int
+		Message struct {
+			Usage struct {
+				InputTokens              int `json:"input_tokens"`
+				CacheCreationInputTokens int `json:"cache_creation_input_tokens"`
+				CacheReadInputTokens     int `json:"cache_read_input_tokens"`
+				OutputTokens             int `json:"output_tokens"`
+			} `json:"usage"`
+		} `json:"message"`
+		Usage struct {
+			InputTokens  int `json:"input_tokens"`
+			OutputTokens int `json:"output_tokens"`
+		} `json:"usage"`
 		Block struct {
 			Type, ID, Name, Text string
 			Input                json.RawMessage
@@ -225,6 +279,9 @@ func (o *output) anthropic(data []byte) (bool, error) {
 	switch frame.Type {
 	case "error":
 		return false, ErrUpstream
+	case "message_start":
+		u := frame.Message.Usage
+		o.recordUsage(u.InputTokens+u.CacheCreationInputTokens+u.CacheReadInputTokens, u.OutputTokens, 0)
 	case "content_block_start":
 		switch frame.Block.Type {
 		case "text":
@@ -249,6 +306,7 @@ func (o *output) anthropic(data []byte) (bool, error) {
 			call.Arguments = append(call.Arguments, frame.Delta.Partial...)
 		}
 	case "message_delta":
+		o.recordUsage(frame.Usage.InputTokens, frame.Usage.OutputTokens, 0)
 		switch frame.Delta.StopReason {
 		case "", "end_turn", "stop_sequence", "tool_use":
 		default:
@@ -264,7 +322,13 @@ func (o *output) gemini(data []byte) (bool, error) {
 	var frame struct {
 		Error          json.RawMessage
 		PromptFeedback struct{ BlockReason string }
-		Candidates     []struct {
+		UsageMetadata  *struct {
+			PromptTokenCount     int `json:"promptTokenCount"`
+			CandidatesTokenCount int `json:"candidatesTokenCount"`
+			ThoughtsTokenCount   int `json:"thoughtsTokenCount"`
+			TotalTokenCount      int `json:"totalTokenCount"`
+		} `json:"usageMetadata"`
+		Candidates []struct {
 			Index        int
 			FinishReason string
 			Content      struct {
@@ -284,6 +348,13 @@ func (o *output) gemini(data []byte) (bool, error) {
 	}
 	if frame.Error != nil || frame.PromptFeedback.BlockReason != "" {
 		return false, ErrUpstream
+	}
+	if u := frame.UsageMetadata; u != nil {
+		comp := u.CandidatesTokenCount + u.ThoughtsTokenCount
+		if comp == 0 && u.TotalTokenCount > u.PromptTokenCount {
+			comp = u.TotalTokenCount - u.PromptTokenCount
+		}
+		o.recordUsage(u.PromptTokenCount, comp, u.TotalTokenCount)
 	}
 	for _, candidate := range frame.Candidates {
 		if candidate.Index != 0 {

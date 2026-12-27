@@ -1,6 +1,6 @@
 import { useEffect, useState, type FormEvent } from 'react'
-import { BookOpen, Brain, Pencil, Plus, Search, Trash2 } from 'lucide-react'
-import { errorText, type Citation, type Memory } from './api'
+import { BookOpen, Brain, Pencil, Plus, Search, Sparkles, Trash2 } from 'lucide-react'
+import { errorText, type Citation, type Memory, type Skill } from './api'
 import { Citations, ErrorNote } from './Shared'
 import type { PageProps } from './Workspace'
 
@@ -118,6 +118,122 @@ export function Memories({ api, session }: PageProps) {
         <button className="text-btn" disabled={busy || !!draft || !!removing} onClick={() => setDraft(m)}><Pencil />编辑</button>
         <button className="text-btn" disabled={busy || !!draft || !!removing} onClick={() => setRemoving(m.id)}><Trash2 />删除</button>
       </div>}
+    </article>)}
+  </div>
+}
+
+type SkillDraft = {
+  id: string
+  name: string
+  description: string
+  keywords: string
+  instructions: string
+  scaffold: string
+}
+
+function toDraft(skill: Skill): SkillDraft {
+  return {
+    id: skill.id, name: skill.name, description: skill.description,
+    keywords: skill.keywords.join('、'), instructions: skill.instructions, scaffold: skill.scaffold ?? '',
+  }
+}
+
+export function Skills({ api, session }: PageProps) {
+  const allowed = session.device.permissions.includes('chat')
+  const [items, setItems] = useState<Skill[]>([])
+  const [draft, setDraft] = useState<SkillDraft>()
+  const [removing, setRemoving] = useState('')
+  const [error, setError] = useState('')
+  const [busy, setBusy] = useState(true)
+  useEffect(() => {
+    if (!allowed) return
+    let closed = false
+    api<{ skills: Skill[] }>('skills')
+      .then(data => { if (!closed) setItems(data.skills ?? []) })
+      .catch(e => { if (!closed) setError(errorText(e)) })
+      .finally(() => { if (!closed) setBusy(false) })
+    return () => { closed = true }
+  }, [allowed, api])
+
+  async function save(e: FormEvent) {
+    e.preventDefault()
+    if (!draft || !draft.name.trim() || !draft.instructions.trim()) return
+    setBusy(true)
+    setError('')
+    try {
+      const path = draft.id ? `skills/${encodeURIComponent(draft.id)}` : 'skills'
+      const saved = await api<Skill>(path, draft.id ? 'PUT' : 'POST', {
+        name: draft.name.trim(), description: draft.description.trim(),
+        keywords: draft.keywords.split(/[、,，\s]+/).filter(Boolean),
+        instructions: draft.instructions.trim(), scaffold: draft.scaffold.trim(),
+      })
+      setItems(draft.id ? items.map(s => s.id === draft.id ? saved : s) : [...items, saved])
+      setDraft(undefined)
+    } catch (e) {
+      setError(errorText(e))
+    } finally {
+      setBusy(false)
+    }
+  }
+  async function remove() {
+    setBusy(true)
+    setError('')
+    try {
+      await api(`skills/${encodeURIComponent(removing)}`, 'DELETE')
+      setItems(items.filter(s => s.id !== removing))
+      setRemoving('')
+    } catch (e) {
+      setError(errorText(e))
+    } finally {
+      setBusy(false)
+    }
+  }
+  if (!allowed) return <p className="hint">此设备没有对话权限，请在 Mac 上授权。</p>
+  return <div className="stack">
+    <p className="hint">输入框输入 / 可快速调用技能；未选择时会根据内容自动匹配。技能只指导回答风格，不会改变任务权限。</p>
+    {draft ? <form onSubmit={save} className="stack project-form">
+      <label>技能名称
+        <input value={draft.name} maxLength={40} required disabled={busy} placeholder="例如：竞品分析"
+          onChange={e => setDraft({ ...draft, name: e.target.value })} />
+      </label>
+      <label>一句话描述
+        <input value={draft.description} maxLength={200} disabled={busy} placeholder="在技能列表中的说明"
+          onChange={e => setDraft({ ...draft, description: e.target.value })} />
+      </label>
+      <label>触发关键词（用逗号或顿号分隔）
+        <input value={draft.keywords} disabled={busy} placeholder="自动匹配时使用，例如：竞品、对比、分析"
+          onChange={e => setDraft({ ...draft, keywords: e.target.value })} />
+      </label>
+      <label>指令
+        <textarea rows={4} required disabled={busy} value={draft.instructions}
+          placeholder="告诉模型应如何组织输出"
+          onChange={e => setDraft({ ...draft, instructions: e.target.value })} />
+      </label>
+      <label>引导模板（可选）
+        <textarea rows={2} disabled={busy} value={draft.scaffold}
+          placeholder="选择技能后填入输入框的起始文本"
+          onChange={e => setDraft({ ...draft, scaffold: e.target.value })} />
+      </label>
+      <div className="row">
+        <button type="button" className="secondary" disabled={busy} onClick={() => setDraft(undefined)}>取消</button>
+        <button className="primary" disabled={busy || !draft.name.trim() || !draft.instructions.trim()}>保存技能</button>
+      </div>
+    </form> : <button className="secondary" disabled={busy || !!removing} onClick={() => setDraft(toDraft({
+      id: '', name: '', description: '', keywords: [], instructions: '', scaffold: '', builtin: false,
+    }))}><Plus />新建技能</button>}
+    <ErrorNote message={error} />
+    {!items.length && !busy && !draft && !error && <p className="hint"><Sparkles />暂无技能</p>}
+    {items.map(s => <article className="memory" key={s.id}>
+      <p><strong>{s.name}</strong>{s.builtin ? '（内置）' : ''}</p>
+      {s.description && <p>{s.description}</p>}
+      {!!s.keywords.length && <p className="hint">关键词：{s.keywords.join('、')}</p>}
+      {!s.builtin && (removing === s.id ? <div className="row">
+        <button className="secondary" disabled={busy} onClick={() => setRemoving('')}>取消</button>
+        <button className="danger" disabled={busy} onClick={remove}>确认删除</button>
+      </div> : <div className="row">
+        <button className="text-btn" disabled={busy || !!draft || !!removing} onClick={() => setDraft(toDraft(s))}><Pencil />编辑</button>
+        <button className="text-btn" disabled={busy || !!draft || !!removing} onClick={() => setRemoving(s.id)}><Trash2 />删除</button>
+      </div>)}
     </article>)}
   </div>
 }

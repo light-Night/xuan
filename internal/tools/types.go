@@ -13,6 +13,7 @@ import (
 const (
 	Read        = "read"
 	List        = "list"
+	Find        = "find"
 	Write       = "write"
 	Web         = "web"
 	Search      = "search"

@@ -1,13 +1,17 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import Markdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import {
-  Check, ChevronDown, CornerLeftUp, FileClock, FolderOpen, ListChecks, LoaderCircle,
-  Play, Plus, ShieldAlert, Square, X,
+  AlertTriangle, Check, ChevronDown, Circle, FileClock, FolderOpen, ListChecks, LoaderCircle,
+  Play, Plus, ShieldAlert, Square, Trash2, X,
 } from 'lucide-react'
-import { describeError, errorText, formatTime, grants, projectPath, statuses, taskPath, type Audit, type Client, type Task } from './api'
+import {
+  describeError, errorText, formatCompactTokens, formatTime, grants, projectPath,
+  statuses, taskPath, type Audit, type Client, type PlanStep, type Project, type Task,
+} from './api'
 import { Citations, CopyButton, Countdown, ErrorNote, Modal } from './Shared'
 import { Composer } from './Composer'
+import { findThread, getContextStatus } from './threads'
 import type { PageProps } from './Workspace'
 
 const eventLabels: Record<string, string> = {
@@ -41,34 +45,86 @@ function AuditLog({ api, task }: { api: Client; task: Task }) {
   </>
 }
 
-function EditablePlan({ task, disabled, run }: { task: Task; disabled: boolean; run: (steps: string[]) => void }) {
-  const [steps, setSteps] = useState(task.steps)
-  return <section className="plan">
-    <h3><ListChecks />执行计划</h3>
-    <p className="hint">可以直接编辑步骤，确认后由 Mac 执行。</p>
-    {steps.map((step, i) => <div key={i} className="step">
-      <span>{i + 1}</span>
-      <textarea aria-label={`步骤 ${i + 1}`} data-testid={`step-${i}`} value={step} rows={1}
-        onChange={e => setSteps(steps.map((s, j) => i === j ? e.target.value : s))} />
-      <button className="icon" aria-label={`删除步骤 ${i + 1}`} disabled={steps.length === 1}
-        onClick={() => setSteps(steps.filter((_, j) => j !== i))}><X /></button>
-    </div>)}
-    <div className="row apart">
-      <button className="text-btn" disabled={steps.length >= 24}
-        onClick={() => setSteps([...steps, ''])}><Plus />添加步骤</button>
-      <button data-testid="run" className="primary" disabled={disabled || steps.some(s => !s.trim())}
-        onClick={() => run(steps.map(s => s.trim()))}><Play />确认执行</button>
-    </div>
-  </section>
+function stepItems(task: Task): PlanStep[] {
+  if (task.plan?.length) return task.plan
+  const fallbackStatus = task.status === 'completed'
+    ? 'completed'
+    : task.status === 'failed'
+      ? 'failed'
+      : task.status === 'stopped' || task.status === 'interrupted'
+        ? 'stopped'
+        : task.status === 'running'
+          ? 'running'
+          : 'pending'
+  return task.steps.map((title, i) => ({ id: `legacy-${i}`, title, status: fallbackStatus }))
 }
 
-function Answer({ task }: { task: Task }) {
+function StepIcon({ status }: { status: PlanStep['status'] }) {
+  switch (status) {
+    case 'completed': return <Check />
+    case 'running': return <LoaderCircle className="spin" />
+    case 'waiting': return <ShieldAlert />
+    case 'failed': return <X />
+    case 'stopped': return <Square />
+    default: return <Circle />
+  }
+}
+
+function PlanStepList({ items }: { items: PlanStep[] }) {
+  return <ol className="plan-steps">
+    {items.map(step => <li key={step.id} className={`plan-step st-${step.status}`}>
+      <span className="plan-step-icon" aria-hidden="true"><StepIcon status={step.status} /></span>
+      <span className="plan-step-title">{step.title}</span>
+      {step.detail && <span className="plan-step-detail">{step.detail}</span>}
+    </li>)}
+  </ol>
+}
+
+function ExecutionPlan({ task, isLatest, owner, disabled, run }: {
+  task: Task
+  isLatest: boolean
+  owner: boolean
+  disabled: boolean
+  run: () => void
+}) {
+  const items = stepItems(task)
+  if (!items.length) return null
+  const done = items.filter(s => s.status === 'completed').length
+  if (task.status === 'running' || task.status === 'waiting') {
+    return <section className="exec-plan" data-testid={isLatest ? 'execution-plan' : undefined}>
+      <div className="exec-plan-head">
+        <h3><ListChecks />任务规划与执行</h3>
+        <span className="exec-plan-progress">{done}/{items.length}</span>
+      </div>
+      <PlanStepList items={items} />
+    </section>
+  }
+  if (task.status === 'planned') {
+    return <section className="exec-plan" data-testid={isLatest ? 'execution-plan' : undefined}>
+      <div className="exec-plan-head">
+        <h3><ListChecks />任务规划</h3>
+        <span className="exec-plan-progress">{items.length} 步</span>
+      </div>
+      <PlanStepList items={items} />
+      {isLatest && owner && <div className="row apart exec-plan-actions">
+        <span className="hint">此任务尚未启动</span>
+        <button data-testid="run" className="primary" disabled={disabled} onClick={run}><Play />开始执行</button>
+      </div>}
+    </section>
+  }
+  return <details className="plan-summary" data-testid={isLatest ? 'execution-plan' : undefined}>
+    <summary><ListChecks />规划与执行 · {items.length} 步{done > 0 && task.status === 'completed' ? '已完成' : ''}<ChevronDown /></summary>
+    <PlanStepList items={items} />
+  </details>
+}
+
+function Answer({ task, isLatest }: { task: Task; isLatest: boolean }) {
   // Avoid reparsing the entire Markdown document on every token. Even
   // after completion, output must not initiate requests to external URLs.
   if (task.status === 'running') {
-    return <div className="answer streaming" data-testid="answer">{task.answer}</div>
+    return <div className="answer streaming" data-testid={isLatest ? 'answer' : undefined}>{task.answer}</div>
   }
-  return <div className="answer" data-testid="answer">
+  return <div className="answer" data-testid={isLatest ? 'answer' : undefined}>
     <Markdown remarkPlugins={[remarkGfm]} skipHtml
       disallowedElements={['img', 'a', 'input']} unwrapDisallowed>
       {task.answer}
@@ -78,48 +134,98 @@ function Answer({ task }: { task: Task }) {
 }
 
 type Props = PageProps & {
-  task: Task; tasks: Task[]; ready: boolean; created: (task: Task) => void; open: (task?: Task) => void
+  task: Task
+  tasks: Task[]
+  ready: boolean
+  created: (task: Task) => void
+  open: (task?: Task) => void
+  onDelete?: (ids: string[]) => void
+  onNewInProject?: (project: Project) => void
 }
 
-export function Conversation({ task, tasks, api, session, ready, created, open }: Props) {
-  const [audit, setAudit] = useState(false)
+export function Conversation({ task, tasks, api, session, ready, created, open, onDelete, onNewInProject }: Props) {
+  const [auditTask, setAuditTask] = useState<Task | null>(null)
+  const [confirmDelete, setConfirmDelete] = useState(false)
   const [busy, setBusy] = useState(false)
+  const [deleting, setDeleting] = useState(false)
   const [error, setError] = useState('')
   const scroller = useRef<HTMLDivElement>(null)
   const following = useRef(true)
-  const { status, approval, citations } = task
+
+  const thread = useMemo(() => {
+    const merged = tasks.some(t => t.id === task.id)
+      ? tasks.map(t => t.id === task.id ? task : t)
+      : [task, ...tasks]
+    return findThread(merged, task.id)!
+  }, [tasks, task])
+
+  const latest = thread.latest
+  const { status, approval } = latest
   const planned = status === 'planned'
   const active = planned || status === 'running' || status === 'waiting'
-  const owner = task.deviceId === session.device.id
-  const parent = tasks.find(t => t.id === task.parentId)
-  const model = session.models.find(m => m.id === task.model)
+  const owner = latest.deviceId === session.device.id
+  const ctx = useMemo(() => getContextStatus(thread, session), [thread, session])
+
+  useEffect(() => {
+    setError('')
+  }, [latest.id])
 
   useEffect(() => {
     const el = scroller.current
     if (el && !planned && following.current) el.scrollTop = el.scrollHeight
-  }, [planned, status, task.answer, approval?.id])
+  }, [planned, status, latest.id, latest.answer, approval?.id, thread.turns.length])
 
-  async function action(name: string, body?: object) {
+  async function action(target: Task, name: string, body?: object) {
     setBusy(true)
     setError('')
     try {
-      await api(`${taskPath(task.id)}/${name}`, 'POST', body)
+      await api(`${taskPath(target.id)}/${name}`, 'POST', body)
     } catch (e) {
       setError(errorText(e))
     } finally {
       setBusy(false)
     }
   }
+
+  async function deleteThread() {
+    setDeleting(true)
+    setError('')
+    try {
+      const res = await api<{ deleted: string[] }>(`${taskPath(latest.id)}?thread=1`, 'DELETE')
+      setConfirmDelete(false)
+      onDelete?.(res.deleted ?? thread.turns.map(t => t.id))
+      open()
+    } catch (e) {
+      setError(errorText(e))
+      setConfirmDelete(false)
+    } finally {
+      setDeleting(false)
+    }
+  }
+
+  function startNewChat() {
+    if (thread.project && onNewInProject) onNewInProject(thread.project)
+    else open()
+  }
+
   const disabled = busy || !ready
   return <>
     <div className="controls">
       <span className={`status ${status}`} data-testid="task-state" data-status={status}>
         <span className={`dot ${status}`} />{statuses[status]}
       </span>
+      <span className={`context-pill ctx-${ctx.level}`} data-testid="context-meter"
+        title={`上下文占用约 ${ctx.usedTokens} / ${ctx.limitTokens} tokens，已连续对话 ${ctx.completedTurns}/${ctx.maxTurns} 轮`}>
+        上下文 {formatCompactTokens(ctx.usedTokens)}/{formatCompactTokens(ctx.limitTokens)} · {ctx.completedTurns}/{ctx.maxTurns} 轮
+      </span>
       <span className="spacer" />
-      <button className="text-btn" data-testid="audit" onClick={() => setAudit(true)}><FileClock />审计记录</button>
+      <button className="text-btn" data-testid="audit" onClick={() => setAuditTask(latest)}><FileClock />审计记录</button>
+      {onDelete && <button className="text-btn delete-action" data-testid="delete-thread"
+        disabled={thread.active || busy || deleting}
+        title={thread.active ? '请先停止执行中的任务再删除' : '删除此对话'}
+        onClick={() => setConfirmDelete(true)}><Trash2 />删除</button>}
       {active && owner &&
-        <button className="danger" data-testid="stop" disabled={busy} onClick={() => action('stop')}>
+        <button className="danger" data-testid="stop" disabled={busy} onClick={() => action(latest, 'stop')}>
           <Square />{planned ? '取消计划' : '停止'}
         </button>}
     </div>
@@ -128,57 +234,107 @@ export function Conversation({ task, tasks, api, session, ready, created, open }
       following.current = el.scrollHeight - el.clientHeight - el.scrollTop < 90
     }}>
       <div className="thread">
-        {parent && <button className="text-btn parent" onClick={() => open(parent)}>
-          <CornerLeftUp />上文：<span className="truncate">{parent.prompt}</span>
-        </button>}
-        <div className="bubble">{task.prompt}</div>
-        <div className="identity"><img width="27" height="27" src="/xuan.svg" alt="" />Xuan
-          <span>{model?.model || task.model} · {task.localOnly ? '仅本地' : '允许外部访问'}</span>
-        </div>
-        <p className="reason">{task.reason}</p>
-        {task.project && <p className="chosen-folder" data-testid="project-context">
-          <FolderOpen />项目：{task.project.name} · {projectPath(session, task.project)}
+        {thread.project && <p className="chosen-folder" data-testid="project-context">
+          <FolderOpen />项目：{thread.project.name} · {projectPath(session, thread.project)}
         </p>}
-        <div className="tags">
-          {task.permissions?.map(p => <span key={p}>{grants[p] ?? p}</span>)}
-          {task.useMemory && <span>使用记忆</span>}
-          {!task.project && task.roots?.map(id => <span key={id}>{session.roots.find(r => r.id === id)?.name ?? id}</span>)}
-        </div>
-        {active && !owner && <p className="hint">由其他设备发起，请在原设备上操作。</p>}
-        {planned && owner
-          ? <EditablePlan task={task} disabled={disabled} run={steps => action('run', { steps })} />
-          : <details>
-            <summary><ListChecks />执行计划 · {task.steps.length} 步<ChevronDown /></summary>
-            <ol>{task.steps.map((s, i) => <li key={i}>{s}</li>)}</ol>
-          </details>}
-        {!!citations?.length && <details>
-          <summary>引用来源 · {citations.length} 条<ChevronDown /></summary>
-          <Citations items={citations} session={session} />
-        </details>}
-        {task.answer && <Answer task={task} />}
-        {status === 'running' && <p className="pending"><LoaderCircle className="spin" />正在执行…</p>}
-        {status === 'waiting' && approval && <section className="approval" key={approval.id}>
-          <h3><ShieldAlert />操作审批 · {grants[approval.kind] || approval.kind}</h3>
-          <p>{approval.summary}</p>
-          <pre dir="ltr">{approval.detail}</pre>
-          <Countdown until={approval.expiresAt}>{(expired, remaining) => <>
-            <p className="hint">{expired ? '审批已过期' : `仅对本次操作有效 · 剩余 ${remaining}`}</p>
-            {owner && <div className="row">
-              <button data-testid="deny" className="secondary" disabled={disabled || expired}
-                onClick={() => action('approve', { id: approval.id, allow: false })}><X />拒绝</button>
-              <button data-testid="approve" className="primary" disabled={disabled || expired}
-                onClick={() => action('approve', { id: approval.id, allow: true })}><Check />批准本次</button>
+        {thread.turns.map((turn, idx) => {
+          const isLatest = turn.id === latest.id
+          const turnModel = session.models.find(m => m.id === turn.model)
+          const turnPlanned = turn.status === 'planned'
+          const turnActive = turnPlanned || turn.status === 'running' || turn.status === 'waiting'
+          const turnOwner = turn.deviceId === session.device.id
+          const prev = idx > 0 ? thread.turns[idx - 1] : undefined
+          const showTags = idx === 0
+            || JSON.stringify(turn.permissions) !== JSON.stringify(prev?.permissions)
+            || turn.useMemory !== prev?.useMemory
+            || JSON.stringify(turn.roots) !== JSON.stringify(prev?.roots)
+            || turn.skill?.id !== prev?.skill?.id
+          return <div className="turn" key={turn.id} data-turn={idx + 1}>
+            {idx > 0 && <div className="turn-sep" aria-hidden="true"><span>第 {idx + 1} 轮</span></div>}
+            <div className="bubble">{turn.prompt}</div>
+            <div className="identity">
+              <img width="27" height="27" src="/xuan.svg" alt="" />Xuan
+              <span>
+                {turnModel?.model || turn.model} · {turn.localOnly ? '仅本地' : '允许外部访问'}
+                {turn.usage && turn.usage.totalTokens > 0 &&
+                  ` · ${formatCompactTokens(turn.usage.totalTokens)} tokens${turn.usage.estimated ? '（估算）' : ''}`}
+              </span>
+              {!isLatest && <button className="text-btn turn-audit" onClick={() => setAuditTask(turn)}>
+                <FileClock />审计
+              </button>}
+            </div>
+            {turn.reason && <p className="reason">{turn.reason}</p>}
+            {showTags && <div className="tags">
+              {turn.skill && <span className="skill-tag">技能：{turn.skill.name}</span>}
+              {turn.permissions?.map(p => <span key={p}>{grants[p] ?? p}</span>)}
+              {turn.useMemory && <span>使用记忆</span>}
+              {!turn.project && turn.roots?.map(id => <span key={id}>{session.roots.find(r => r.id === id)?.name ?? id}</span>)}
             </div>}
-          </>}</Countdown>
-        </section>}
-        <ErrorNote message={error || describeError(task.error)} />
+            {turnActive && !turnOwner && <p className="hint">由其他设备发起，请在原设备上操作。</p>}
+            <ExecutionPlan task={turn} isLatest={isLatest} owner={turnOwner} disabled={disabled}
+              run={() => action(turn, 'run')} />
+            {!!turn.citations?.length && <details>
+              <summary>引用来源 · {turn.citations.length} 条<ChevronDown /></summary>
+              <Citations items={turn.citations} session={session} />
+            </details>}
+            {turn.answer && <Answer task={turn} isLatest={isLatest} />}
+            {turn.status === 'running' && <p className="pending">
+              <LoaderCircle className="spin" />
+              {(() => {
+                const runningStep = turn.plan?.find(s => s.status === 'running')
+                return runningStep ? `正在${runningStep.title}…` : '正在执行…'
+              })()}
+            </p>}
+            {turn.status === 'waiting' && turn.approval && <section className="approval" key={turn.approval.id}>
+              <h3><ShieldAlert />操作审批 · {grants[turn.approval.kind] || turn.approval.kind}</h3>
+              <p>{turn.approval.summary}</p>
+              <pre dir="ltr">{turn.approval.detail}</pre>
+              <Countdown until={turn.approval.expiresAt}>{(expired, remaining) => <>
+                <p className="hint">{expired ? '审批已过期' : `仅对本次操作有效 · 剩余 ${remaining}`}</p>
+                {turnOwner && <div className="row">
+                  <button data-testid="deny" className="secondary" disabled={disabled || expired}
+                    onClick={() => action(turn, 'approve', { id: turn.approval!.id, allow: false })}><X />拒绝</button>
+                  <button data-testid="approve" className="primary" disabled={disabled || expired}
+                    onClick={() => action(turn, 'approve', { id: turn.approval!.id, allow: true })}><Check />批准本次</button>
+                </div>}
+              </>}</Countdown>
+            </section>}
+            {turn.error && <ErrorNote message={describeError(turn.error)} />}
+          </div>
+        })}
+        <ErrorNote message={error} />
+        {ctx.level !== 'ok' && <div className={`context-banner ctx-${ctx.level}`} data-testid="context-banner">
+          <AlertTriangle />
+          <span>{ctx.reason}</span>
+          <button className={ctx.level === 'full' ? 'primary' : 'secondary'} data-testid="new-project-chat" onClick={startNewChat}>
+            <Plus />{thread.project ? '在项目下发起新对话' : '发起新对话'}
+          </button>
+        </div>}
         {['stopped', 'interrupted', 'failed'].includes(status) && <>
           <p className="hint">未自动重试。已发生的外部操作无法回滚，请核对执行记录和实际结果。</p>
-          <button className="secondary" onClick={() => open()}>返回新会话</button>
+          <div className="row">
+            {thread.project && onNewInProject && <button className="primary" onClick={startNewChat}>
+              <Plus />在项目下发起新对话
+            </button>}
+            <button className="secondary" onClick={() => open()}>返回新会话</button>
+          </div>
         </>}
       </div>
     </div>
-    {status === 'completed' && <Composer api={api} session={session} parent={task} ready={ready} created={created} />}
-    {audit && <Modal title="审计记录" close={() => setAudit(false)}><AuditLog api={api} task={task} /></Modal>}
+    {status === 'completed' && ctx.level !== 'full' &&
+      <Composer key={latest.id} api={api} session={session} parent={latest} ready={ready} created={created} />}
+    {auditTask && <Modal title="审计记录" close={() => setAuditTask(null)}><AuditLog api={api} task={auditTask} /></Modal>}
+    {confirmDelete && <Modal title="删除对话" close={() => !deleting && setConfirmDelete(false)}>
+      <div className="stack">
+        <p>确定要删除对话「{thread.title}」吗？{thread.turns.length > 1 ? `将一并删除该对话中的全部 ${thread.turns.length} 轮记录。` : ''}</p>
+        <p className="hint">删除后无法恢复。历史 Token 统计数据仍会保留。</p>
+        <div className="row apart">
+          <button className="secondary" disabled={deleting} onClick={() => setConfirmDelete(false)}>取消</button>
+          <button className="danger" data-testid="confirm-delete-thread" disabled={deleting} onClick={deleteThread}>
+            {deleting && <LoaderCircle className="spin" />}确认删除
+          </button>
+        </div>
+      </div>
+    </Modal>}
   </>
 }

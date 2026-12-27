@@ -1,9 +1,12 @@
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, beforeAll, expect, it, vi } from 'vitest'
-import { createClient, describeError, type Session, type Task } from './api'
+import { createClient, describeError, type Session, type Skill, type Task } from './api'
 import { Composer } from './Composer'
 import { Conversation } from './Conversation'
-import { Knowledge, Memories } from './Library'
+import { ConversationManager } from './ConversationManager'
+import { Knowledge, Memories, Skills } from './Library'
+import { ModelSettings } from './ModelSettings'
+import { buildThreads, getContextStatus, getProjectNewChatState } from './threads'
 import { applyEvent } from './useTasks'
 
 const session: Session = {
@@ -11,8 +14,8 @@ const session: Session = {
   device: { id: 'here', name: 'Phone', permissions: ['chat', 'memory', 'network', 'read', 'cloud'] },
   roots: [{ id: 'notes', name: '笔记' }],
   models: [
-    { id: 'on-device', name: '本地', provider: 'ollama', model: 'local', local: true },
-    { id: 'remote', name: '云端', provider: 'openai', model: 'cloud', local: false },
+    { id: 'on-device', name: '本地', provider: 'ollama', model: 'local', local: true, contextTokens: 8192 },
+    { id: 'remote', name: '云端', provider: 'openai', model: 'cloud', local: false, contextTokens: 128000 },
   ],
 }
 
@@ -72,7 +75,7 @@ it('limits task permissions to the device and drops external choices on returnin
   await waitFor(() => expect(created).toHaveBeenCalledWith(task))
   expect(api).toHaveBeenCalledWith('tasks', 'POST', {
     prompt: '测试', parentId: '', permissions: ['read'], roots: ['notes'],
-    useMemory: false, model: 'on-device', localOnly: true,
+    useMemory: false, model: 'on-device', localOnly: true, autoRun: true,
   })
 })
 
@@ -91,12 +94,13 @@ it('explains how to enable project folders without requesting a listing from a c
   render(<Composer api={api} session={restricted} ready created={vi.fn()} />)
   fireEvent.click(screen.getByText('新建项目'))
   expect(screen.getByRole('dialog').textContent).toContain('读取与检索')
-  expect(api).not.toHaveBeenCalled()
+  expect(api.mock.calls.every(call => call[0] === 'skills')).toBe(true)
 })
 
 it('discards stale folder results and submits the current folder binding only', async () => {
   const project = { id: 'p', name: '项目', root: 'notes', path: '' }
   const api = vi.fn()
+    .mockResolvedValueOnce({ skills: [] })
     .mockResolvedValueOnce({ folders: ['旧目录'], binding: 'initial' })
     .mockReturnValueOnce(new Promise(() => {}))
     .mockResolvedValueOnce({ folders: [], binding: 'current' })
@@ -200,4 +204,258 @@ it('searches only the selected directory and renders citation provenance', async
   expect(api).toHaveBeenCalledWith('search?q=1%262&root=notes')
   expect(screen.getByRole('heading').textContent).toContain('笔记 / ideas.md')
   expect(screen.getByText(/第 3 段/)).toBeTruthy()
+})
+
+it('groups multi-turn tasks into one thread, applies deleted events, and gates new project chats by context', () => {
+  const project = { id: 'p1', name: '水墨项目', root: 'notes', path: 'ink' }
+  const t1: Task = {
+    ...task, id: 't1', parentId: '', prompt: '第一轮问题', answer: '第一轮回答',
+    status: 'completed', project, createdAt: '2026-12-20T01:00:00Z', updatedAt: '2026-12-20T01:00:10Z',
+    usage: { promptTokens: 500, completionTokens: 200, totalTokens: 700, contextTokens: 700 },
+  }
+  const t2: Task = {
+    ...task, id: 't2', parentId: 't1', prompt: '第二轮追问', answer: '第二轮回答',
+    status: 'completed', project, createdAt: '2026-12-20T01:05:00Z', updatedAt: '2026-12-20T01:05:10Z',
+    usage: { promptTokens: 900, completionTokens: 300, totalTokens: 1200, contextTokens: 1200 },
+  }
+  const threads = buildThreads([t2, t1])
+  expect(threads).toHaveLength(1)
+  expect(threads[0].turns.map(t => t.id)).toEqual(['t1', 't2'])
+  expect(threads[0].title).toBe('第一轮问题')
+  expect(threads[0].totalTokens).toBe(1900)
+
+  const healthy = getContextStatus(threads[0], session)
+  expect(healthy.level).toBe('ok')
+  expect(getProjectNewChatState(threads, session).allowed).toBe(false)
+
+  const fullTurn: Task = { ...t2, usage: { promptTokens: 7500, completionTokens: 500, totalTokens: 8000, contextTokens: 8000 } }
+  const fullThreads = buildThreads([fullTurn, t1])
+  expect(getContextStatus(fullThreads[0], session).level).toBe('full')
+  expect(getProjectNewChatState(fullThreads, session).allowed).toBe(true)
+
+  const afterDelete = applyEvent([t2, t1], { type: 'deleted', taskId: 't2', seq: 4 })
+  expect(afterDelete.map(t => t.id)).toEqual(['t1'])
+})
+
+it('renders multi-turn conversation in one thread, guides new project chat when context is full, and supports deletion', async () => {
+  const project = { id: 'p1', name: '设计方案', root: 'notes', path: '' }
+  const t1: Task = {
+    ...task, id: 't1', parentId: '', prompt: '首轮问题', answer: '首轮答案',
+    status: 'completed', project, permissions: ['read'], roots: ['notes'],
+    createdAt: '2026-12-20T01:00:00Z', updatedAt: '2026-12-20T01:00:10Z',
+  }
+  const t2: Task = {
+    ...task, id: 't2', parentId: 't1', prompt: '第二轮问题', answer: '第二轮答案',
+    status: 'completed', project, permissions: ['read'], roots: ['notes'],
+    createdAt: '2026-12-20T01:02:00Z', updatedAt: '2026-12-20T01:02:10Z',
+    usage: { promptTokens: 7400, completionTokens: 600, totalTokens: 8000, contextTokens: 8000 },
+  }
+  const api = vi.fn().mockResolvedValue({ deleted: ['t1', 't2'] })
+  const onDelete = vi.fn()
+  const onNewInProject = vi.fn()
+  const open = vi.fn()
+  render(<Conversation task={t2} tasks={[t2, t1]} api={api} session={session} ready
+    created={vi.fn()} open={open} onDelete={onDelete} onNewInProject={onNewInProject} />)
+
+  expect(screen.getByText('首轮问题')).toBeTruthy()
+  expect(screen.getByText('第二轮问题')).toBeTruthy()
+  expect(screen.getAllByTestId('project-context')).toHaveLength(1)
+  expect(screen.getByTestId('context-banner')).toBeTruthy()
+
+  fireEvent.click(screen.getByTestId('new-project-chat'))
+  expect(onNewInProject).toHaveBeenCalledWith(project)
+
+  fireEvent.click(screen.getByTestId('delete-thread'))
+  fireEvent.click(screen.getByTestId('confirm-delete-thread'))
+  await waitFor(() => expect(api).toHaveBeenCalledWith('tasks/t2?thread=1', 'DELETE'))
+  expect(onDelete).toHaveBeenCalledWith(['t1', 't2'])
+  expect(open).toHaveBeenCalledWith()
+})
+
+it('guides users to continue an existing project conversation when context is sufficient', () => {
+  const project = { id: 'p1', name: '设计方案', root: 'notes', path: '' }
+  const existing: Task = {
+    ...task, id: 't1', prompt: '现有对话', answer: '回答', status: 'completed', project,
+    permissions: ['read'], roots: ['notes'],
+    usage: { promptTokens: 300, completionTokens: 100, totalTokens: 400, contextTokens: 400 },
+  }
+  const threads = buildThreads([existing])
+  const open = vi.fn()
+  render(<Composer api={vi.fn()} session={session} ready created={vi.fn()}
+    initialProject={project} threads={threads} open={open} />)
+  expect(screen.getByTestId('project-continue-notice')).toBeTruthy()
+  expect(screen.getByTestId('prompt')).toHaveProperty('disabled', true)
+  fireEvent.click(screen.getByText('继续原对话'))
+  expect(open).toHaveBeenCalledWith(existing)
+})
+
+it('filters and batch-deletes conversations in ConversationManager', async () => {
+  const project = { id: 'p1', name: '设计方案', root: 'notes', path: '' }
+  const t1: Task = { ...task, id: 't1', prompt: '项目会话一', status: 'completed', project }
+  const t2: Task = { ...task, id: 't2', prompt: '普通会话一', status: 'completed' }
+  const t3: Task = { ...task, id: 't3', prompt: '运行中会话', status: 'running' }
+  const threads = buildThreads([t1, t2, t3])
+  const api = vi.fn().mockResolvedValue({ deleted: ['t1', 't2'] })
+  const onDeleted = vi.fn()
+  render(<ConversationManager api={api} session={session} threads={threads}
+    open={vi.fn()} onDeleted={onDeleted} close={vi.fn()} />)
+
+  expect(screen.getByLabelText('选择对话：运行中会话')).toHaveProperty('disabled', true)
+  fireEvent.click(screen.getByLabelText('选择对话：项目会话一'))
+  fireEvent.click(screen.getByLabelText('选择对话：普通会话一'))
+  fireEvent.click(screen.getByTestId('batch-delete'))
+  fireEvent.click(screen.getByTestId('confirm-batch-delete'))
+  await waitFor(() => expect(api).toHaveBeenCalledWith('tasks/delete', 'POST', {
+    ids: ['t1', 't2'],
+    thread: true,
+  }))
+  expect(onDeleted).toHaveBeenCalledWith(['t1', 't2'])
+})
+
+it('displays token statistics by time range and model inside Settings', async () => {
+  const stats = {
+    summary: { promptTokens: 1200, completionTokens: 450, totalTokens: 1650, requests: 3, estimatedRequests: 0 },
+    byModel: [
+      { modelId: 'on-device', modelName: '本地', model: 'local', provider: 'ollama', local: true, promptTokens: 800, completionTokens: 250, totalTokens: 1050, requests: 2 },
+      { modelId: 'remote', modelName: '云端', model: 'cloud', provider: 'openai', local: false, promptTokens: 400, completionTokens: 200, totalTokens: 600, requests: 1 },
+    ],
+    daily: [{ date: '2026-12-21', promptTokens: 1200, completionTokens: 450, totalTokens: 1650, requests: 3 }],
+    models: [
+      { modelId: 'on-device', modelName: '本地', model: 'local', provider: 'ollama', local: true },
+      { modelId: 'remote', modelName: '云端', model: 'cloud', provider: 'openai', local: false },
+    ],
+  }
+  const api = vi.fn().mockResolvedValue(stats)
+  render(<ModelSettings api={api} session={session} refresh={vi.fn()} folders={vi.fn()} device={vi.fn()} />)
+  fireEvent.click(screen.getByText('Token 统计'))
+  await waitFor(() => expect(screen.getByTestId('stats-total').textContent).toBe('1,650'))
+  expect(screen.getByTestId('stats-prompt').textContent).toBe('1,200')
+  expect(screen.getByTestId('stats-completion').textContent).toBe('450')
+  expect(screen.getByTestId('stats-requests').textContent).toBe('3')
+  expect(api.mock.calls[0][0]).toMatch(/^stats\/tokens\?from=\d+&to=\d+&tzOffset=/)
+
+  fireEvent.change(screen.getByTestId('stats-model-filter'), { target: { value: 'remote' } })
+  await waitFor(() => expect(api.mock.calls.some(call => String(call[0]).includes('model=remote'))).toBe(true))
+
+  fireEvent.click(screen.getByRole('tab', { name: '全部' }))
+  await waitFor(() => expect(api.mock.calls.some(call => /^stats\/tokens\?model=remote&tzOffset=/.test(String(call[0])))).toBe(true))
+})
+
+it('shows live planning and execution progress without requiring plan confirmation, then collapses on completion', () => {
+  const runningTask: Task = {
+    ...task,
+    status: 'running',
+    plan: [
+      { id: 'prepare', title: '分析需求与规划执行', status: 'completed' },
+      { id: 'retrieval', title: '检索项目资料', status: 'completed', detail: '命中 2 条引用' },
+      { id: 'tool-1', title: '读取文件内容', status: 'running' },
+      { id: 'answer', title: '思考并生成结果', status: 'pending' },
+    ],
+  }
+  const props = { api: vi.fn(), session, ready: true, created: vi.fn(), open: vi.fn() }
+  const { rerender } = render(<Conversation task={runningTask} tasks={[runningTask]} {...props} />)
+  expect(screen.queryByTestId('run')).toBeNull()
+  expect(screen.getByTestId('execution-plan').tagName).toBe('SECTION')
+  expect(screen.getByText('命中 2 条引用')).toBeTruthy()
+  expect(screen.getByText('正在读取文件内容…')).toBeTruthy()
+
+  const doneTask: Task = {
+    ...runningTask,
+    status: 'completed',
+    answer: '已完成整理。',
+    plan: runningTask.plan!.map(step => ({ ...step, status: 'completed' })),
+  }
+  rerender(<Conversation task={doneTask} tasks={[doneTask]} {...props} />)
+  expect(screen.getByTestId('execution-plan').tagName).toBe('DETAILS')
+  expect(screen.getByText('规划与执行 · 4 步已完成')).toBeTruthy()
+})
+
+it('defaults project conversations to all available project permissions without manual selection', async () => {
+  const fullSession: Session = {
+    ...session,
+    device: { id: 'here', name: 'Mac', permissions: ['chat', 'read', 'write', 'memory', 'network', 'command', 'mcp', 'cloud'] },
+    roots: [{ id: 'notes', name: '资料库', writable: true }],
+  }
+  const project = { id: 'p1', name: '知识库整理', root: 'notes', path: '我的知识库' }
+  const api = vi.fn().mockResolvedValue({ ...task, status: 'running', project })
+  const created = vi.fn()
+  render(<Composer api={api} session={fullSession} initialProject={project} ready created={created} />)
+
+  fireEvent.change(screen.getByTestId('prompt'), { target: { value: '生成 git 常用命令文档' } })
+  fireEvent.click(screen.getByTestId('create'))
+  await waitFor(() => expect(created).toHaveBeenCalledOnce())
+  expect(api).toHaveBeenCalledWith('tasks', 'POST', expect.objectContaining({
+    projectId: 'p1',
+    roots: ['notes'],
+    permissions: ['read', 'write'],
+    useMemory: true,
+    localOnly: true,
+    autoRun: true,
+  }))
+
+  // Disabling local-only inside a project also pre-enables granted external tools.
+  fireEvent.click(screen.getByTestId('scope'))
+  fireEvent.click(screen.getByTestId('local-only'))
+  expect(screen.getByTestId('permission-network')).toHaveProperty('checked', true)
+  expect(screen.getByTestId('permission-command')).toHaveProperty('checked', true)
+  expect(screen.getByTestId('permission-mcp')).toHaveProperty('checked', true)
+})
+
+it('offers skills through the slash menu, filters them, attaches the chosen skill, and submits its id', async () => {
+  const list: Skill[] = [
+    { id: 'doc-writer', name: '文档撰写', description: '生成结构化文档', keywords: ['文档'], instructions: '写文档', builtin: true },
+    { id: 'c1', name: '竞品分析', description: '对比多个竞品', keywords: ['竞品'], instructions: '做竞品分析', builtin: false },
+  ]
+  const api = vi.fn()
+    .mockResolvedValueOnce({ skills: list })
+    .mockResolvedValueOnce(task)
+  const created = vi.fn()
+  render(<Composer api={api} session={session} ready created={created} />)
+
+  fireEvent.change(screen.getByTestId('prompt'), { target: { value: '/' } })
+  const menu = await screen.findByTestId('skill-menu')
+  expect(menu.textContent).toContain('文档撰写')
+  expect(menu.textContent).toContain('竞品分析')
+
+  fireEvent.change(screen.getByTestId('prompt'), { target: { value: '/竞品' } })
+  await waitFor(() => expect(within(screen.getByTestId('skill-menu')).getAllByRole('option')).toHaveLength(1))
+  fireEvent.click(within(screen.getByTestId('skill-menu')).getByText('竞品分析'))
+  expect(screen.getByTestId('skill-chip').textContent).toContain('竞品分析')
+  expect(screen.queryByTestId('skill-menu')).toBeNull()
+
+  fireEvent.change(screen.getByTestId('prompt'), { target: { value: '对比 A 与 B' } })
+  fireEvent.click(screen.getByTestId('create'))
+  await waitFor(() => expect(created).toHaveBeenCalledWith(task))
+  expect(api).toHaveBeenCalledWith('tasks', 'POST', expect.objectContaining({ skillId: 'c1', prompt: '对比 A 与 B' }))
+})
+
+it('creates and deletes custom skills while keeping built-in skills read-only', async () => {
+  const builtin: Skill = {
+    id: 'doc-writer', name: '文档撰写', description: '生成结构化文档', keywords: ['文档'], instructions: '写文档', builtin: true,
+  }
+  const api = vi.fn()
+    .mockResolvedValueOnce({ skills: [builtin] })
+    .mockResolvedValueOnce({ id: 'c1', name: '竞品分析', description: '', keywords: ['竞品', '对比'], instructions: '做竞品分析', builtin: false })
+    .mockResolvedValueOnce({ ok: true })
+  render(<Skills api={api} session={session} />)
+
+  await screen.findByText('文档撰写')
+  expect(screen.getByText('（内置）')).toBeTruthy()
+  expect(screen.queryByText('编辑')).toBeNull()
+
+  fireEvent.click(screen.getByText('新建技能'))
+  fireEvent.change(screen.getByLabelText('技能名称'), { target: { value: '竞品分析' } })
+  fireEvent.change(screen.getByLabelText('触发关键词（用逗号或顿号分隔）'), { target: { value: '竞品、对比' } })
+  fireEvent.change(screen.getByLabelText('指令'), { target: { value: '做竞品分析' } })
+  fireEvent.click(screen.getByText('保存技能'))
+  await screen.findByText('竞品分析')
+
+  fireEvent.click(screen.getByText('删除'))
+  fireEvent.click(screen.getByText('确认删除'))
+  await waitFor(() => expect(screen.queryByText('竞品分析')).toBeNull())
+  expect(api.mock.calls).toEqual([
+    ['skills'],
+    ['skills', 'POST', { name: '竞品分析', description: '', keywords: ['竞品', '对比'], instructions: '做竞品分析', scaffold: '' }],
+    ['skills/c1', 'DELETE'],
+  ])
 })
