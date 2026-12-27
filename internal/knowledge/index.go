@@ -121,10 +121,16 @@ func collect(ctx context.Context, dir string) ([]document, error) {
 	var size int
 	err = fs.WalkDir(root.FS(), ".", func(name string, e fs.DirEntry, err error) error {
 		if err != nil {
-			return err
+			return nil
 		}
 		if err := ctx.Err(); err != nil {
 			return err
+		}
+		if e.IsDir() {
+			if base := e.Name(); base == ".git" || base == "node_modules" {
+				return fs.SkipDir
+			}
+			return nil
 		}
 		if !e.Type().IsRegular() || !utf8.ValidString(name) {
 			return nil
@@ -136,7 +142,7 @@ func collect(ctx context.Context, dir string) ([]document, error) {
 		}
 		data, err := readDocument(root, name)
 		if err != nil {
-			return err
+			return nil
 		}
 		if len(bytes.TrimSpace(data)) == 0 || !utf8.Valid(data) || bytes.IndexByte(data, 0) >= 0 {
 			return nil

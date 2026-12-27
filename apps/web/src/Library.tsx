@@ -1,5 +1,5 @@
 import { useEffect, useState, type FormEvent } from 'react'
-import { BookOpen, Brain, Pencil, Plus, Search, Sparkles, Trash2 } from 'lucide-react'
+import { BookOpen, Brain, Pencil, Plus, RefreshCw, Search, Sparkles, Trash2 } from 'lucide-react'
 import { errorText, type Citation, type Memory, type Skill } from './api'
 import { Citations, ErrorNote } from './Shared'
 import type { PageProps } from './Workspace'
@@ -9,7 +9,19 @@ export function Knowledge({ api, session }: PageProps) {
   const [root, setRoot] = useState('')
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
+  const [indexing, setIndexing] = useState(false)
   const [results, setResults] = useState<Citation[]>()
+  async function reindex() {
+    setError('')
+    setIndexing(true)
+    try {
+      await api('search/reindex', 'POST', {})
+    } catch (e) {
+      setError(errorText(e))
+    } finally {
+      setIndexing(false)
+    }
+  }
   async function search(e: FormEvent) {
     e.preventDefault()
     const params = new URLSearchParams({ q: query.trim() })
@@ -31,11 +43,16 @@ export function Knowledge({ api, session }: PageProps) {
   }
   return <div className="stack">
     <form onSubmit={search} className="stack">
-      <select value={root} aria-label="检索目录" disabled={busy}
-        onChange={e => { setRoot(e.target.value); setResults(undefined) }}>
-        <option value="">全部授权目录</option>
-        {session.roots.map(r => <option key={r.id} value={r.id}>{r.name}</option>)}
-      </select>
+      <div className="row">
+        <select value={root} aria-label="检索目录" disabled={busy || indexing}
+          onChange={e => { setRoot(e.target.value); setResults(undefined) }}>
+          <option value="">全部授权目录</option>
+          {session.roots.map(r => <option key={r.id} value={r.id}>{r.name}</option>)}
+        </select>
+        <button type="button" className="secondary" disabled={busy || indexing} onClick={reindex}>
+          <RefreshCw className={indexing ? 'spin' : undefined} />{indexing ? '索引中…' : '重新索引'}
+        </button>
+      </div>
       <div className="row">
         <input value={query} type="search" placeholder="输入关键词" aria-label="知识库关键词"
           disabled={busy} onChange={e => { setQuery(e.target.value); setResults(undefined) }} />

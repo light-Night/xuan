@@ -362,3 +362,30 @@ func TestRelevantMemories(t *testing.T) {
 		t.Fatalf("small set should return all 9, got %d err=%v", len(all), err)
 	}
 }
+
+func TestNestedMarkdownAndFuzzySearch(t *testing.T) {
+	s := newStore(t)
+	dir := t.TempDir()
+	nested := filepath.Join(dir, "a", "b", "c", "d")
+	if err := os.MkdirAll(nested, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(dir, ".git"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, ".git", "ignored.md"), []byte("深层秘密"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(nested, "guide.md"), []byte("西湖的游船每天早上八点开船。"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	n, err := s.Index(t.Context(), "docs", dir)
+	if err != nil || n != 1 {
+		t.Fatalf("Index = %d, %v; want 1, nil", n, err)
+	}
+	// Natural-language query that is not a contiguous literal phrase still matches via fallback.
+	got, err := s.SearchPrompt(t.Context(), "西湖游船几点开", map[string]string{"docs": dir}, 5)
+	if err != nil || len(got) != 1 || got[0].Path != "a/b/c/d/guide.md" {
+		t.Fatalf("Search = %+v, %v", got, err)
+	}
+}

@@ -124,7 +124,11 @@ func New(s *store.Store, k *knowledge.Store, dataDir string) (*Controller, error
 		return nil, err
 	}
 	p.savedRoots = saved
-	return &Controller{store: s, Knowledge: k, dir: dataDir, policy: p, jobs: map[string]*job{}, budget: taskBudget}, nil
+	ctrl := &Controller{store: s, Knowledge: k, dir: dataDir, policy: p, jobs: map[string]*job{}, budget: taskBudget}
+	if len(p.Roots) > 0 {
+		ctrl.startIndexLocked(p.Roots)
+	}
+	return ctrl, nil
 }
 
 func (c *Controller) Config() Config {
@@ -167,7 +171,8 @@ func (c *Controller) applyPolicyLocked(ctx context.Context, p *policy) error {
 	}
 	// Tool policy changes invalidate every previously approved operation.
 	// A model-only snapshot retains the exact same engine and root bindings.
-	if p.engine != c.policy.engine {
+	engineChanged := p.engine != c.policy.engine
+	if engineChanged {
 		for _, j := range c.jobs {
 			j.cancel()
 		}
@@ -184,6 +189,9 @@ func (c *Controller) applyPolicyLocked(ctx context.Context, p *policy) error {
 		return err
 	}
 	c.policy = p
+	if engineChanged && len(p.Roots) > 0 {
+		c.startIndexLocked(p.Roots)
+	}
 	return nil
 }
 
@@ -195,6 +203,24 @@ func (c *Controller) stopIndex() {
 		<-c.indexDone
 		c.indexCancel = nil
 	}
+}
+
+func (c *Controller) startIndexLocked(roots []Root) {
+	c.stopIndex()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	c.indexCancel, c.indexDone = cancel, done
+	list := slices.Clone(roots)
+	go func() {
+		defer close(done)
+		defer cancel()
+		for _, r := range list {
+			if ctx.Err() != nil {
+				return
+			}
+			_, _ = c.Knowledge.Index(ctx, r.ID, r.Path)
+		}
+	}()
 }
 
 func (c *Controller) Reindex(ctx context.Context) error {
@@ -211,15 +237,16 @@ func (c *Controller) Reindex(ctx context.Context) error {
 	c.mu.Unlock()
 	defer close(done)
 	defer cancel()
+	var firstErr error
 	for _, r := range roots {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if _, err := c.Knowledge.Index(ctx, r.ID, r.Path); err != nil {
-			return err
+		if _, err := c.Knowledge.Index(ctx, r.ID, r.Path); err != nil && firstErr == nil {
+			firstErr = err
 		}
 	}
-	return nil
+	return firstErr
 }
 
 func (c *Controller) Search(ctx context.Context, q string, roots []string) ([]store.Citation, error) {
@@ -227,6 +254,9 @@ func (c *Controller) Search(ctx context.Context, q string, roots []string) ([]st
 	p := c.policy
 	c.mu.Unlock()
 	out, err := p.search(ctx, c.Knowledge.Search, q, roots)
+	if err == nil && len(out) == 0 {
+		out, err = p.search(ctx, c.Knowledge.SearchPrompt, q, roots)
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.policy != p {
