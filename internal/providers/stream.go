@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"time"
 )
 
 // Stream rechecks selection and consent before looking up credentials. It
@@ -60,8 +61,16 @@ func (r *Router) Stream(ctx context.Context, req Request, emit Emit) error {
 		}
 	}
 
-	resp, err := r.client.Do(post)
+	// Keep the caller's cancellation distinct from a silent model service.
+	run, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	idle := time.AfterFunc(r.idle, func() { cancel(context.DeadlineExceeded) })
+	defer idle.Stop()
+	resp, err := r.client.Do(post.WithContext(run))
 	if err != nil {
+		if ctx.Err() == nil && run.Err() != nil {
+			return context.Cause(run)
+		}
 		return safeTransportError(ctx, err)
 	}
 	defer resp.Body.Close()
@@ -69,11 +78,27 @@ func (r *Router) Stream(ctx context.Context, req Request, emit Emit) error {
 		return fmt.Errorf("%w (HTTP %d)", ErrUpstream, resp.StatusCode)
 	}
 	out := &output{emit: emit, key: key, tools: req.Tools, turn: len(req.Messages)}
-	err = readEvents(ctx, resp.Body, sel.Kind, out)
+	err = readEvents(ctx, activeReader{resp.Body, func() { idle.Reset(r.idle) }}, sel.Kind, out)
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
+	if err != nil && run.Err() != nil {
+		return context.Cause(run)
+	}
 	return err
+}
+
+type activeReader struct {
+	io.Reader
+	active func()
+}
+
+func (r activeReader) Read(p []byte) (int, error) {
+	n, err := r.Reader.Read(p)
+	if n > 0 {
+		r.active()
+	}
+	return n, err
 }
 
 // Never return URL errors, response bodies or Keychain diagnostics to the

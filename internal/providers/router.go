@@ -16,7 +16,12 @@ type Router struct {
 	endpoints []Endpoint
 	keys      KeyStore
 	client    *http.Client
+	idle      time.Duration
 }
+
+// A local model may load, or buffer a long tool call, without sending
+// anything. Bound the silence, not the total length of an answer.
+const streamIdle = 10 * time.Minute
 
 const (
 	DefaultLocalContextTokens = 262144
@@ -61,14 +66,13 @@ func New(endpoints []Endpoint, keys KeyStore) (*Router, error) {
 	}
 	// Neither an environment proxy nor a redirect may move a prompt or key
 	// to another destination after selection/approval.
-	return &Router{endpoints: models, keys: keys, client: &http.Client{
+	return &Router{endpoints: models, keys: keys, idle: streamIdle, client: &http.Client{
 		Transport: &http.Transport{
 			DialContext:         (&net.Dialer{Timeout: 15 * time.Second}).DialContext,
 			TLSHandshakeTimeout: 15 * time.Second,
 			IdleConnTimeout:     90 * time.Second,
 			ForceAttemptHTTP2:   true,
 		},
-		Timeout: 5 * time.Minute,
 		CheckRedirect: func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse
 		},

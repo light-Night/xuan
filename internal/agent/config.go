@@ -124,7 +124,7 @@ func New(s *store.Store, k *knowledge.Store, dataDir string) (*Controller, error
 		return nil, err
 	}
 	p.savedRoots = saved
-	return &Controller{store: s, Knowledge: k, dir: dataDir, policy: p, jobs: map[string]*job{}}, nil
+	return &Controller{store: s, Knowledge: k, dir: dataDir, policy: p, jobs: map[string]*job{}, budget: taskBudget}, nil
 }
 
 func (c *Controller) Config() Config {
