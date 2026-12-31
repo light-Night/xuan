@@ -330,3 +330,82 @@ test('a conversation can be compressed, and its notes carried into a new one', a
   expect(JSON.stringify(xuan.model.requests.at(-1).body.messages)).toContain('新要点：周日上午')
   await expect(page.locator('.turn')).toHaveCount(1)
 })
+
+test('the chosen theme applies immediately, survives a reload and keeps the layout intact', async ({ page, xuan }) => {
+  await pair(page, xuan, '深色浏览器')
+  const html = page.locator('html')
+  await expect(html).toHaveAttribute('data-theme', 'light')
+  await page.getByTestId('toggle-theme').click()
+  await expect(html).toHaveAttribute('data-theme', 'dark')
+  await expect(page.getByTestId('toggle-theme')).toHaveAttribute('aria-label', '切换到浅色模式')
+  await checkWidth(page)
+  await page.reload()
+  await expect(page.getByTestId('toggle-theme')).toBeVisible()
+  await expect(html).toHaveAttribute('data-theme', 'dark')
+  await page.getByTestId('toggle-theme').click()
+  await expect(html).toHaveAttribute('data-theme', 'light')
+})
+
+test('a turn can be regenerated and edited into a new turn', async ({ page, xuan }) => {
+  await pair(page, xuan, '改写浏览器')
+  xuan.model.enqueue({ chunks: ['第一版回答'] })
+  await send(page, '介绍一下读书会')
+  await status(page, 'completed')
+  await expect(page.getByTestId('answer')).toContainText('第一版回答')
+
+  // Regenerating a finished turn appends a new turn carrying the same question.
+  xuan.model.enqueue({ chunks: ['第二版回答'] })
+  await page.getByTestId('regenerate-turn-1').click()
+  await expect(page.locator('.turn')).toHaveCount(2)
+  await status(page, 'completed')
+  await expect(page.getByTestId('answer')).toContainText('第二版回答')
+  expect(JSON.stringify(xuan.model.requests[1].body.messages)).toContain('介绍一下读书会')
+
+  // Editing a turn opens an inline composer prefilled with that turn's prompt.
+  await page.getByTestId('edit-turn-1').click()
+  const editor = page.getByTestId('turn-edit')
+  await expect(editor).toBeVisible()
+  await expect(editor.getByTestId('prompt')).toHaveValue('介绍一下读书会')
+  await checkWidth(page)
+  await editor.getByTestId('prompt').fill('介绍一下春季读书会')
+  xuan.model.enqueue({ chunks: ['第三版回答'] })
+  await editor.getByTestId('create').click()
+  await expect(page.getByTestId('turn-edit')).toHaveCount(0)
+  await expect(page.locator('.turn')).toHaveCount(3)
+  await status(page, 'completed')
+  await expect(page.getByTestId('answer')).toContainText('第三版回答')
+  expect(JSON.stringify(xuan.model.requests[2].body.messages)).toContain('介绍一下春季读书会')
+})
+
+test('text attachments are added, dropped, removed and sent with the task', async ({ page, xuan }) => {
+  await pair(page, xuan, '附件浏览器')
+  const picker = page.getByTestId('attachment-input')
+  const chip = page.getByTestId('attachment-chip')
+  await picker.setInputFiles({ name: '笔记.md', mimeType: 'text/markdown', buffer: Buffer.from('读书会每周三晚七点') })
+  await expect(chip).toHaveCount(1)
+  await expect(chip).toContainText('笔记.md')
+
+  // Dropping a file on the composer works without opening the file dialog.
+  const dataTransfer = await page.evaluateHandle(() => {
+    const dt = new DataTransfer()
+    dt.items.add(new File(['三楼会议室已预定'], '会议.txt', { type: 'text/plain' }))
+    return dt
+  })
+  await page.getByTestId('prompt').dispatchEvent('drop', { dataTransfer })
+  await expect(chip).toHaveCount(2)
+  await checkWidth(page)
+
+  // Removing one attachment keeps the other, and only that one is sent.
+  await page.getByLabel('移除附件 笔记.md').click()
+  await expect(chip).toHaveCount(1)
+  await expect(chip).toContainText('会议.txt')
+
+  xuan.model.enqueue({ chunks: ['已读附件'] })
+  await send(page, '总结附件')
+  await status(page, 'completed')
+  await expect(page.getByTestId('answer')).toContainText('已读附件')
+  const body = JSON.stringify(xuan.model.requests[0].body.messages)
+  expect(body).toContain('三楼会议室已预定')
+  expect(body).not.toContain('读书会每周三晚七点')
+  await expect(chip).toHaveCount(0)
+})

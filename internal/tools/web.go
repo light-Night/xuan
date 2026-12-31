@@ -21,6 +21,12 @@ func parseURL(raw string) (*url.URL, error) {
 	return u, nil
 }
 
+// localHost reports names that must never be reached by the web or browser
+// tools: the loopback name and the mDNS/local suffixes.
+func localHost(host string) bool {
+	return host == "localhost" || strings.HasSuffix(host, ".localhost") || strings.HasSuffix(host, ".local")
+}
+
 // Reject known non-public destinations before prompting. Names still need
 // independent DNS and address checks at connection time.
 func webURL(raw string) error {
@@ -32,7 +38,7 @@ func webURL(raw string) error {
 	if ip, err := netip.ParseAddr(host); err == nil && !publicIP(ip) {
 		return ErrDenied
 	}
-	if host == "localhost" || strings.HasSuffix(host, ".localhost") || strings.HasSuffix(host, ".local") {
+	if localHost(host) {
 		return ErrDenied
 	}
 	return nil

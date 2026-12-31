@@ -20,6 +20,10 @@ const (
 	taskBudget = time.Hour
 
 	lastTurnNotice = "\n\nThe tool budget for this task is used up. Do not call any more tools. Answer now with what you have found, and state clearly what is still unfinished or unverified."
+
+	// A local model can stop after a thinking-only turn, leaving the answer
+	// empty. Ask once for plain text before failing the task.
+	emptyAnswerNotice = "Write the final answer now as plain text. Do not call any tools."
 )
 
 // budget is a deadline that can be paused. Its owner serializes calls.
@@ -55,7 +59,7 @@ func timedOut(ctx context.Context) bool {
 }
 
 func readOnly(call providers.ToolCall) bool {
-	return slices.Contains([]string{tools.Read, tools.List, tools.Find, tools.Web, tools.Search}, call.Name)
+	return slices.Contains([]string{tools.Read, tools.List, tools.Find, tools.Grep, tools.Document, tools.Web, tools.Search}, call.Name)
 }
 
 // recovery returns the message that lets the model work around a failed

@@ -2,6 +2,7 @@ package tools
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -28,6 +29,37 @@ func TestBrowserPolicyAndValidation(t *testing.T) {
 	} {
 		if _, err := e.Execute(t.Context(), s, call, approve(t, e)); err != ErrInvalid {
 			t.Fatalf("call %+v: want ErrInvalid, got %v", call, err)
+		}
+	}
+}
+
+func TestBrowserNavigationPolicy(t *testing.T) {
+	e := engine(t, Config{Allow: Permissions{Browser: true}, PreapproveReads: true})
+	for _, raw := range []string{
+		"http://127.0.0.1:8080/", "https://[::1]/", "http://localhost/",
+		"http://169.254.169.254/latest/meta-data/", "http://10.0.0.1/",
+		"http://192.168.1.1/", "http://printer.local/", "file:///etc/passwd",
+		"http://user:pass@example.org/",
+	} {
+		if err := e.browserURL(raw); !errors.Is(err, ErrDenied) && !errors.Is(err, ErrInvalid) {
+			t.Errorf("navigation accepted: %s (%v)", raw, err)
+		}
+	}
+	if err := e.browserURL("https://example.org/"); err != nil {
+		t.Errorf("public navigation rejected: %v", err)
+	}
+
+	// Local automation may opt into loopback, but metadata stays denied.
+	local := engine(t, Config{Allow: Permissions{Browser: true}, PreapproveReads: true, AllowLocalhostBrowser: true})
+	if err := local.browserURL("http://127.0.0.1:8080/"); err != nil {
+		t.Errorf("loopback rejected with AllowLocalhostBrowser: %v", err)
+	}
+	if err := local.browserURL("http://localhost/"); err != nil {
+		t.Errorf("localhost name rejected with AllowLocalhostBrowser: %v", err)
+	}
+	for _, raw := range []string{"http://169.254.169.254/", "http://10.0.0.1/"} {
+		if err := local.browserURL(raw); !errors.Is(err, ErrDenied) {
+			t.Errorf("non-loopback private host accepted: %s (%v)", raw, err)
 		}
 	}
 }
@@ -64,7 +96,7 @@ func TestBrowserAutomationAndDataExtraction(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	e := engine(t, Config{Allow: Permissions{Browser: true}, PreapproveReads: true, Timeout: 20 * time.Second})
+	e := engine(t, Config{Allow: Permissions{Browser: true}, PreapproveReads: true, Timeout: 20 * time.Second, AllowLocalhostBrowser: true})
 	defer e.Close()
 	s := scope()
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)

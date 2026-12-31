@@ -14,8 +14,12 @@ const (
 	Read        = "read"
 	List        = "list"
 	Find        = "find"
+	Grep        = "grep"
+	Document    = "document"
 	Write       = "write"
 	Edit        = "edit"
+	Delete      = "delete"
+	Move        = "move"
 	Web         = "web"
 	Search      = "search"
 	Browser     = "browser"
@@ -66,6 +70,7 @@ type Call struct {
 	Kind      string          `json:"kind"`
 	Root      string          `json:"root,omitempty"`
 	Path      string          `json:"path,omitempty"`
+	Dest      string          `json:"dest,omitempty"`
 	Content   string          `json:"content,omitempty"`
 	OldText   string          `json:"old_text,omitempty"`
 	NewText   string          `json:"new_text,omitempty"`
@@ -103,9 +108,11 @@ type Config struct {
 	SearchURL       string // configured GET endpoint; query sent as ?q=...
 	Commands        map[string]Command
 	Servers         map[string]Server
-	ApprovalTTL     time.Duration // default 2 minutes
 	Timeout         time.Duration // default 15 seconds, excluding approval
 	MaxBytes        int64         // default 128 KiB per file or tool response
+	// AllowLocalhostBrowser lets the browser tool navigate to loopback for
+	// local automation. Metadata and private (non-loopback) hosts stay denied.
+	AllowLocalhostBrowser bool
 }
 
 // Scope is supplied by the server. Authorized must recheck the live grant.
@@ -121,16 +128,15 @@ type Scope struct {
 // Approval is private to the approving device. It includes potentially
 // sensitive user data: never log it or put it in an audit summary.
 type Approval struct {
-	ID        string    `json:"id"`
-	Kind      string    `json:"kind"`
-	Summary   string    `json:"summary"`
-	Detail    string    `json:"detail"`
-	DeviceID  string    `json:"-"`
-	TaskID    string    `json:"-"`
-	Call      Call      `json:"-"`
-	Diff      string    `json:"-"`
-	Target    string    `json:"-"`
-	ExpiresAt time.Time `json:"expiresAt"`
+	ID       string `json:"id"`
+	Kind     string `json:"kind"`
+	Summary  string `json:"summary"`
+	Detail   string `json:"detail"`
+	DeviceID string `json:"-"`
+	TaskID   string `json:"-"`
+	Call     Call   `json:"-"`
+	Diff     string `json:"-"`
+	Target   string `json:"-"`
 }
 
 type Result struct {

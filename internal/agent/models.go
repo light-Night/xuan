@@ -134,5 +134,8 @@ func (c *Controller) changeModel(ctx context.Context, device string, edit ModelC
 	// Always overlay just these two fields onto the latest policy.
 	p := *c.policy
 	p.Models, p.router = models, router
+	// The embedding base URL follows the Ollama endpoint, so a changed URL
+	// must rebuild the local embedder.
+	p.embedder, p.embedKey = buildEmbedder(p.Config)
 	return c.applyPolicyLocked(ctx, &p)
 }

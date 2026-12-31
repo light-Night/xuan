@@ -23,6 +23,17 @@ type candidate struct {
 	digest []byte
 }
 
+// A file is identified by root, path and content digest so a stale or edited
+// source can be rejected regardless of when it was indexed.
+type source struct {
+	root, path, digest string
+}
+
+type location struct {
+	source
+	paragraph int
+}
+
 // Search requires the current intersection of host, device and task grants
 // (root ID -> absolute directory). A missing or empty map grants nothing.
 func (s *Store) Search(ctx context.Context, query string, allowedRoots map[string]string, limit int) ([]Citation, error) {
@@ -30,13 +41,13 @@ func (s *Store) Search(ctx context.Context, query string, allowedRoots map[strin
 	if err != nil {
 		return nil, err
 	}
-	return s.search(ctx, expr, allowedRoots, limit, nil, "")
+	return s.search(ctx, expr, query, allowedRoots, limit, nil, "")
 }
 
 // SearchPrompt ranks partial matches for natural-language task prompts,
 // unlike Search which requires all of the supplied literal terms to match.
 func (s *Store) SearchPrompt(ctx context.Context, prompt string, allowedRoots map[string]string, limit int) ([]Citation, error) {
-	return s.search(ctx, promptExpr(prompt), allowedRoots, limit, nil, "")
+	return s.search(ctx, promptExpr(prompt), prompt, allowedRoots, limit, nil, "")
 }
 
 // SearchProject verifies indexed text through the same pinned project directory
@@ -48,16 +59,18 @@ func (s *Store) SearchProject(ctx context.Context, prompt, id, rootPath, rel str
 	if rel != "" {
 		rel += "/"
 	}
-	return s.search(ctx, promptExpr(prompt), map[string]string{id: rootPath}, limit, dir, rel)
+	return s.search(ctx, promptExpr(prompt), prompt, map[string]string{id: rootPath}, limit, dir, rel)
 }
 
-func (s *Store) search(ctx context.Context, expr string, allowedRoots map[string]string, limit int, dir *os.Root, prefix string) ([]Citation, error) {
+// search resolves the granted roots, then either reranks FTS candidates with
+// local embeddings or falls back to keyword-only ranking. query is the raw
+// natural-language text used for the vector side; it is ignored when empty.
+func (s *Store) search(ctx context.Context, expr, query string, allowedRoots map[string]string, limit int, dir *os.Root, prefix string) ([]Citation, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	out := []Citation{}
 	if len(allowedRoots) == 0 || expr == "" {
-		return out, nil
+		return []Citation{}, nil
 	}
 	if limit <= 0 {
 		limit = 10
@@ -80,30 +93,46 @@ func (s *Store) search(ctx context.Context, expr string, allowedRoots map[string
 		args = append(args, id, dir)
 	}
 	if len(pairs) == 0 {
-		return out, nil
+		return []Citation{}, nil
 	}
 	// Filter before ranking/limiting. Reusing an ID for a different directory
 	// does not confer access to a snapshot of the old directory.
+	var (
+		out    []Citation
+		ranked bool
+	)
+	if emb := s.currentEmbedder(); emb != nil && query != "" {
+		if hits, ok := s.searchRanked(ctx, emb, query, args, pairs, limit, dir, prefix); ok {
+			out, ranked = hits, true
+		}
+	}
+	if !ranked {
+		var err error
+		out, err = s.searchFTS(ctx, args, pairs, limit, dir, prefix)
+		if err != nil {
+			return nil, err
+		}
+	}
+	// A revoke can race with a query after SQLite has returned its rows.
+	return s.filterRevoked(ctx, out)
+}
+
+func (s *Store) searchFTS(ctx context.Context, args []any, pairs []string, limit int, dir *os.Root, prefix string) ([]Citation, error) {
 	stmt := `SELECT root, dir, path, paragraph, text, digest FROM knowledge_fts
 		WHERE knowledge_fts MATCH ? AND (root,dir) IN (VALUES ` + strings.Join(pairs, ",") + `)`
+	a := append([]any(nil), args...)
 	if prefix != "" {
 		// Exact slash boundary; '%' and '_' in folder names are literal.
 		stmt += ` AND substr(path,1,length(?))=?`
-		args = append(args, prefix, prefix)
+		a = append(a, prefix, prefix)
 	}
 	stmt += ` ORDER BY rank, rowid LIMIT ? OFFSET ?`
-	type source struct {
-		root, path, digest string
-	}
-	type location struct {
-		source
-		paragraph int
-	}
+	out := []Citation{}
 	verified := make(map[source]bool)
 	seen := make(map[location]bool)
 	const batchSize = 64
 	for offset := 0; len(out) < limit; offset += batchSize {
-		batch, err := s.candidates(ctx, stmt, append(args, batchSize, offset)...)
+		batch, err := s.candidates(ctx, stmt, append(a, batchSize, offset)...)
 		if err != nil {
 			return nil, err
 		}
@@ -128,7 +157,10 @@ func (s *Store) search(ctx context.Context, expr string, allowedRoots map[string
 			break
 		}
 	}
-	// A revoke can race with a query after SQLite has returned its rows.
+	return out, nil
+}
+
+func (s *Store) filterRevoked(ctx context.Context, out []Citation) ([]Citation, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err := ctx.Err(); err != nil {

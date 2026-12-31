@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 
 	"xuan/internal/knowledge"
 	"xuan/internal/providers"
@@ -38,6 +39,26 @@ type Config struct {
 	Commands  []Command            `json:"commands"`
 	MCP       []Server             `json:"mcp"`
 	SearchURL string               `json:"searchURL"`
+	// Embedding enables local-only vector reranking of search results. It is
+	// off unless explicitly enabled with a local model; a disabled or invalid
+	// embedder always degrades to pure keyword search.
+	Embedding *Embedding `json:"embedding,omitempty"`
+	// MemoryAutoSuggest proposes rule-derived memory candidates after a task
+	// completes. Absent means enabled; set false to disable suggestions.
+	MemoryAutoSuggest *bool `json:"memoryAutoSuggest,omitempty"`
+}
+
+// Embedding selects a loopback embedding model. The base URL is taken from the
+// configured Ollama endpoint so a prompt never leaves the machine.
+type Embedding struct {
+	Enabled bool   `json:"enabled"`
+	Model   string `json:"model"`
+}
+
+// MemoryAutoSuggestEnabled reports the effective switch. A config saved before
+// the field existed keeps the default (on).
+func (c Config) MemoryAutoSuggestEnabled() bool {
+	return c.MemoryAutoSuggest == nil || *c.MemoryAutoSuggest
 }
 
 type policy struct {
@@ -46,6 +67,8 @@ type policy struct {
 	router     *providers.Router
 	engine     *tools.Engine
 	paths      map[string]string
+	embedder   knowledge.Embedder
+	embedKey   string
 }
 
 func compile(c Config, dataDir string) (*policy, error) {
@@ -88,7 +111,37 @@ func compile(c Config, dataDir string) (*policy, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &policy{Config: c, savedRoots: c.Roots, router: router, engine: engine, paths: conf.Roots}, nil
+	emb, key := buildEmbedder(c)
+	return &policy{Config: c, savedRoots: c.Roots, router: router, engine: engine, paths: conf.Roots, embedder: emb, embedKey: key}, nil
+}
+
+// buildEmbedder wires a loopback-only local vector source. A disabled or
+// invalid configuration yields a nil embedder (pure FTS) rather than failing
+// the whole policy, so a missing model never locks out search.
+func buildEmbedder(c Config) (knowledge.Embedder, string) {
+	if c.Embedding == nil || !c.Embedding.Enabled {
+		return nil, ""
+	}
+	base := ollamaBase(c.Models)
+	if base == "" {
+		return nil, ""
+	}
+	emb, err := providers.NewEmbedder(base, strings.TrimSpace(c.Embedding.Model))
+	if err != nil {
+		return nil, ""
+	}
+	return emb, base + "\x00" + emb.Model()
+}
+
+// ollamaBase returns the loopback base URL of the first configured Ollama
+// endpoint, so embeddings reuse the same local server as chat.
+func ollamaBase(models []providers.Endpoint) string {
+	for _, m := range models {
+		if m.Kind == providers.Ollama && m.BaseURL != "" {
+			return strings.TrimRight(m.BaseURL, "/")
+		}
+	}
+	return ""
 }
 
 func within(root, path string) bool {
@@ -125,6 +178,7 @@ func New(s *store.Store, k *knowledge.Store, dataDir string) (*Controller, error
 	}
 	p.savedRoots = saved
 	ctrl := &Controller{store: s, Knowledge: k, dir: dataDir, policy: p, jobs: map[string]*job{}, budget: taskBudget}
+	k.SetEmbedder(p.embedder)
 	if len(p.Roots) > 0 {
 		ctrl.startIndexLocked(p.Roots)
 	}
@@ -172,11 +226,16 @@ func (c *Controller) applyPolicyLocked(ctx context.Context, p *policy) error {
 	// Tool policy changes invalidate every previously approved operation.
 	// A model-only snapshot retains the exact same engine and root bindings.
 	engineChanged := p.engine != c.policy.engine
-	if engineChanged {
+	// Enabling, disabling or switching the embedding model must rebuild the
+	// vector index; keyword search itself is unaffected.
+	embedderChanged := p.embedKey != c.policy.embedKey
+	if engineChanged || embedderChanged {
 		for _, j := range c.jobs {
 			j.cancel()
 		}
 		c.stopIndex()
+	}
+	if engineChanged {
 		for _, root := range c.policy.savedRoots {
 			if p.paths[root.ID] != root.Path {
 				if err := c.Knowledge.Revoke(ctx, root.ID); err != nil {
@@ -189,7 +248,8 @@ func (c *Controller) applyPolicyLocked(ctx context.Context, p *policy) error {
 		return err
 	}
 	c.policy = p
-	if engineChanged && len(p.Roots) > 0 {
+	c.Knowledge.SetEmbedder(p.embedder)
+	if (engineChanged || embedderChanged) && len(p.Roots) > 0 {
 		c.startIndexLocked(p.Roots)
 	}
 	return nil

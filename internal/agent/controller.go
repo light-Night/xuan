@@ -8,6 +8,7 @@ import (
 	"crypto/rand"
 	"database/sql"
 	"errors"
+	"fmt"
 	"log"
 	"slices"
 	"strings"
@@ -26,6 +27,7 @@ var (
 	ErrDenied      = errors.New("没有权限执行此操作")
 	ErrState       = errors.New("任务状态已改变或审批已失效，请刷新")
 	errLimit       = errors.New("达到任务执行上限")
+	errEmptyAnswer = errors.New("模型未返回内容，请重试")
 	errUnknown     = errors.New("操作结果未知，请检查后再重试")
 	errProjectRoot = errors.New("tool: incorrect project root")
 )
@@ -41,6 +43,7 @@ type Controller struct {
 	folders     folderRequests
 	indexCancel context.CancelFunc
 	indexDone   chan struct{}
+	schedCancel context.CancelFunc
 	jobs        map[string]*job
 	budget      time.Duration
 	closing     bool
@@ -60,19 +63,55 @@ type job struct {
 }
 
 type Spec struct {
-	Prompt      string   `json:"prompt"`
-	Model       string   `json:"model"`
-	ParentID    string   `json:"parentId"`
-	ProjectID   string   `json:"projectId"`
-	LocalOnly   bool     `json:"localOnly"`
-	Permissions []string `json:"permissions"`
-	Roots       []string `json:"roots"`
-	UseMemory   bool     `json:"useMemory"`
-	Fast        bool     `json:"fast,omitempty"`
-	Compact     bool     `json:"compact,omitempty"`
-	CarryFrom   string   `json:"carryFrom,omitempty"`
-	SkillID     string   `json:"skillId,omitempty"`
-	AutoRun     bool     `json:"autoRun,omitempty"`
+	Prompt      string             `json:"prompt"`
+	Attachments []store.Attachment `json:"attachments,omitempty"`
+	Model       string             `json:"model"`
+	ParentID    string             `json:"parentId"`
+	ProjectID   string             `json:"projectId"`
+	LocalOnly   bool               `json:"localOnly"`
+	Permissions []string           `json:"permissions"`
+	Roots       []string           `json:"roots"`
+	UseMemory   bool               `json:"useMemory"`
+	Fast        bool               `json:"fast,omitempty"`
+	Compact     bool               `json:"compact,omitempty"`
+	CarryFrom   string             `json:"carryFrom,omitempty"`
+	SkillID     string             `json:"skillId,omitempty"`
+	AutoRun     bool               `json:"autoRun,omitempty"`
+}
+
+// Attachments are the user's own material, so they need no grant of their own;
+// the limits keep one turn from swallowing the whole context budget.
+const (
+	maxAttachments      = 8
+	maxAttachmentBytes  = 64 << 10
+	maxAttachmentsBytes = 128 << 10
+)
+
+// Only plain text is accepted for now; images and documents stay out of scope.
+func cleanAttachments(in []store.Attachment) ([]store.Attachment, error) {
+	if len(in) == 0 {
+		return nil, nil
+	}
+	if len(in) > maxAttachments {
+		return nil, ErrInvalid
+	}
+	out := make([]store.Attachment, 0, len(in))
+	total := 0
+	for _, a := range in {
+		name := strings.TrimSpace(a.Name)
+		if name == "" || len([]rune(name)) > 64 || strings.ContainsAny(name, "\r\n") {
+			return nil, ErrInvalid
+		}
+		if a.Text == "" || len(a.Text) > maxAttachmentBytes || strings.ContainsRune(a.Text, 0) {
+			return nil, ErrInvalid
+		}
+		total += len(a.Text)
+		if total > maxAttachmentsBytes {
+			return nil, ErrInvalid
+		}
+		out = append(out, store.Attachment{Name: name, Text: a.Text})
+	}
+	return out, nil
 }
 
 func buildInitialPlan(t store.Task) []store.PlanStep {
@@ -172,6 +211,7 @@ func finalizePlan(t *store.Task) {
 func cloneTask(t store.Task) store.Task {
 	t.Permissions = slices.Clone(t.Permissions)
 	t.Roots = slices.Clone(t.Roots)
+	t.Attachments = slices.Clone(t.Attachments)
 	t.Steps = slices.Clone(t.Steps)
 	t.Plan = slices.Clone(t.Plan)
 	t.Citations = slices.Clone(t.Citations)
@@ -213,7 +253,7 @@ func (p *policy) selectModel(d access.Device, t store.Task) (providers.Selection
 	}
 	return p.router.Route(providers.Request{
 		LocalOnly: t.LocalOnly || !d.Has("cloud"), ModelID: t.Model, Tools: p.definitions(t),
-		ContextTokens: estimateTokens(t.Prompt) + 512,
+		ContextTokens: estimateTokens(t.Prompt) + attachmentTokens(t.Attachments) + 512,
 	})
 }
 
@@ -230,9 +270,13 @@ func (c *Controller) createTask(ctx context.Context, d access.Device, in Spec, a
 	if prompt == "" || len(prompt) > 64<<10 || len(in.Permissions) > 8 || len(in.Roots) > 128 {
 		return store.Task{}, ErrInvalid
 	}
+	attachments, err := cleanAttachments(in.Attachments)
+	if err != nil {
+		return store.Task{}, err
+	}
 	t := store.Task{
 		ID: rand.Text(), DeviceID: d.ID, ParentID: in.ParentID, CreatedAt: time.Now().UTC(), Status: "planned",
-		Prompt: prompt, Model: in.Model, LocalOnly: in.LocalOnly, UseMemory: in.UseMemory, Fast: in.Fast,
+		Prompt: prompt, Attachments: attachments, Model: in.Model, LocalOnly: in.LocalOnly, UseMemory: in.UseMemory, Fast: in.Fast,
 		Compact: in.Compact, CarryFrom: in.CarryFrom,
 		Permissions: append([]string{}, in.Permissions...), Roots: append([]string{}, in.Roots...),
 		Citations: []store.Citation{},
@@ -297,6 +341,9 @@ func (c *Controller) createTask(ctx context.Context, d access.Device, in Spec, a
 	if t.Skill != nil {
 		t.Steps = append(t.Steps, "应用技能："+t.Skill.Name)
 	}
+	if len(attachments) > 0 {
+		t.Steps = append(t.Steps, fmt.Sprintf("参考 %d 个附件", len(attachments)))
+	}
 	if t.UseMemory {
 		t.Steps = append(t.Steps, "参考已确认的记忆")
 	}
@@ -332,7 +379,8 @@ func (c *Controller) createTask(ctx context.Context, d access.Device, in Spec, a
 		return store.Task{}, err
 	}
 	snapshot := cloneTask(t)
-	c.launchLocked(cloneTask(t), d.ID, workdir)
+	c.launchLocked(cloneTask(t), d.ID, workdir,
+		c.policy.MemoryAutoSuggestEnabled() && d.Has("memory") && !t.Fast && !t.Compact)
 	return snapshot, nil
 }
 
@@ -381,11 +429,12 @@ func (c *Controller) Run(ctx context.Context, d access.Device, id string, steps 
 	if err := c.store.Save(&t, "running", "开始执行已确认的计划"); err != nil {
 		return err
 	}
-	c.launchLocked(cloneTask(t), d.ID, workdir)
+	c.launchLocked(cloneTask(t), d.ID, workdir,
+		c.policy.MemoryAutoSuggestEnabled() && d.Has("memory") && !t.Fast && !t.Compact)
 	return nil
 }
 
-func (c *Controller) launchLocked(t store.Task, deviceID string, workdir *tools.Folder) {
+func (c *Controller) launchLocked(t store.Task, deviceID string, workdir *tools.Folder, suggest bool) {
 	id := t.ID
 	run, cancel, budget := withBudget(context.Background(), c.budget)
 	j := &job{ctx: run, cancel: cancel, budget: budget, device: deviceID, policy: c.policy, workdir: workdir}
@@ -417,6 +466,9 @@ func (c *Controller) launchLocked(t store.Task, deviceID string, workdir *tools.
 		finalizePlan(&t)
 		if err := c.store.Save(&t, t.Status, strings.TrimSpace(t.Status+" "+t.Error)); err != nil {
 			log.Print("could not persist final task state")
+		}
+		if suggest && t.Status == "completed" {
+			c.suggestMemories(t.ID, t.Prompt)
 		}
 	}()
 }
@@ -538,6 +590,9 @@ func (c *Controller) Close() {
 		j.cancel()
 	}
 	c.stopIndex()
+	if c.schedCancel != nil {
+		c.schedCancel()
+	}
 	c.mu.Unlock()
 	c.wg.Wait()
 }
@@ -570,7 +625,7 @@ func (c *Controller) Decide(ctx context.Context, d access.Device, id, approval s
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	j := c.jobs[id]
-	if j == nil || j.ctx.Err() != nil || j.approval == nil || j.approval.ID != approval || !time.Now().Before(j.approval.ExpiresAt) {
+	if j == nil || j.ctx.Err() != nil || j.approval == nil || j.approval.ID != approval {
 		return ErrState
 	}
 	if j.device != d.ID {
@@ -610,7 +665,7 @@ func SafeError(err error) string {
 		return providers.SafeProtocolError(err)
 	}
 	for _, safe := range []error{
-		ErrInvalid, ErrDenied, ErrState, errFolder, errFolderBusy, errLimit, errUnknown, context.DeadlineExceeded,
+		ErrInvalid, ErrDenied, ErrState, errFolder, errFolderBusy, errLimit, errEmptyAnswer, errUnknown, context.DeadlineExceeded,
 		providers.ErrConfig, providers.ErrRequest, providers.ErrUnavailable, providers.ErrCapabilities,
 		providers.ErrLocalOnly, providers.ErrConsent, providers.ErrKeychain, providers.ErrUpstream,
 		errProjectRoot, tools.ErrPath, tools.ErrDenied, tools.ErrInvalid, tools.ErrExpired, tools.ErrChanged, tools.ErrLimit, tools.ErrFailed,

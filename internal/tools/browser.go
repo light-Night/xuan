@@ -8,7 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"net/url"
+	"net/netip"
 	"os"
 	"os/exec"
 	"regexp"
@@ -183,11 +183,33 @@ func waitForPageTarget(ctx context.Context, port string) (string, error) {
 	}
 }
 
-func browserURL(raw string) error {
-	u, err := url.Parse(raw)
-	if err != nil || len(raw) > 8192 || !validText(raw) || u.Hostname() == "" ||
-		(u.Scheme != "http" && u.Scheme != "https") {
-		return ErrInvalid
+// browserURL validates a navigation target. Unlike a fetched URL, the browser
+// resolves names itself and cannot pin the dial, so reject non-public literals
+// and local names up front. Loopback stays reachable only when the host enables
+// it for local automation; metadata and private hosts always stay denied.
+func (e *Engine) browserURL(raw string) error {
+	u, err := parseURL(raw)
+	if err != nil {
+		return err
+	}
+	host := strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
+	if ip, err := netip.ParseAddr(host); err == nil {
+		if ip.IsLoopback() {
+			if e.cfg.AllowLocalhostBrowser {
+				return nil
+			}
+			return ErrDenied
+		}
+		if !publicIP(ip) {
+			return ErrDenied
+		}
+		return nil
+	}
+	if localHost(host) {
+		if e.cfg.AllowLocalhostBrowser {
+			return nil
+		}
+		return ErrDenied
 	}
 	return nil
 }
@@ -250,6 +272,9 @@ func (e *Engine) runBrowser(ctx context.Context, s Scope, c Call) (Result, error
 
 	switch c.Action {
 	case "open":
+		if err := e.browserURL(c.URL); err != nil {
+			return Result{}, err
+		}
 		if _, err := sess.cdp.call(ctx, "Page.navigate", map[string]any{"url": c.URL}); err != nil {
 			return Result{}, fmt.Errorf("%w: navigate: %v", ErrFailed, err)
 		}

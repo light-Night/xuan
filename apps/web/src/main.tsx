@@ -4,6 +4,7 @@ import { LoaderCircle, RotateCw } from 'lucide-react'
 import { HttpError, unauthenticated, type Session } from './api'
 import { Brand, ErrorNote } from './Shared'
 import { Pair } from './Pair'
+import { initTheme } from './theme'
 import { Workspace } from './Workspace'
 import './style.css'
 import './workspace.css'
@@ -12,6 +13,8 @@ import './conversation.css'
 // A QR invitation can provide a fragment, which is never sent to the server.
 let invitation = new URLSearchParams(location.hash.slice(1)).get('code') || ''
 if (invitation) history.replaceState(null, '', location.pathname)
+
+initTheme()
 
 function App() {
   const [session, setSession] = useState<Session>()

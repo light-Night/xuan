@@ -146,6 +146,7 @@ func serve(ctx context.Context, opts options) error {
 	}
 	defer grants.Close()
 	tasks.Check = grants.Check
+	tasks.StartScheduler()
 	app := server.Server{Store: db, Agent: tasks, Access: grants}
 	public := app.Public(web)
 	requests, cancelRequests := context.WithCancel(ctx)

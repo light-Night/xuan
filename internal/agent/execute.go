@@ -40,9 +40,12 @@ func (p *policy) definitions(t store.Task) []providers.Tool {
 		if t.Project != nil {
 			add(tools.List, `List one project directory. Use "." for the project folder. Names ending in / are directories.`, "path")
 			add(tools.Find, `Find project files by name (case-insensitive substring) and return matching project-relative paths.`, "query")
+			add(tools.Grep, `Search text inside project files (case-insensitive substring) and return matching path:line with a short snippet.`, "query")
 			add(tools.Read, "Read one text file by project-relative path, e.g. templates/note.md. Use list for directories.", "path")
+			add(tools.Document, "Extract text from one local document by project-relative path. Supports PDF, Word (.docx), Excel (.xlsx) and PowerPoint (.pptx); plain text files are returned as-is.", "path")
 		} else {
 			add(tools.Read, "Read text using a relative path. Allowed root IDs: "+strings.Join(t.Roots, ", "), "root", "path")
+			add(tools.Document, "Extract text from one local document (PDF, .docx, .xlsx, .pptx or plain text). Allowed root IDs: "+strings.Join(t.Roots, ", "), "root", "path")
 		}
 	}
 	if grants.Write {
@@ -55,9 +58,13 @@ func (p *policy) definitions(t store.Task) []providers.Tool {
 		if t.Project != nil && slices.Contains(writable, t.Project.Root) {
 			add(tools.Write, "Write complete text after confirmation. Use a project-relative file path inside an existing directory.", "path", "content")
 			add(tools.Edit, "Replace one exact text snippet in an existing file after confirmation. Prefer edit over write for partial changes.", "path", "old_text", "new_text")
+			add(tools.Delete, "Delete one project file after confirmation. Provide its project-relative path.", "path")
+			add(tools.Move, "Move or rename one project file after confirmation. Provide the source and destination project-relative paths; the destination must not exist.", "path", "dest")
 		} else if t.Project == nil && len(writable) > 0 {
 			add(tools.Write, "Write complete text after confirmation. Relative path. Allowed root IDs: "+strings.Join(writable, ", "), "root", "path", "content")
 			add(tools.Edit, "Replace one exact text snippet in an existing file after confirmation. Prefer edit over write for partial changes. Allowed root IDs: "+strings.Join(writable, ", "), "root", "path", "old_text", "new_text")
+			add(tools.Delete, "Delete one file after confirmation. Allowed root IDs: "+strings.Join(writable, ", "), "root", "path")
+			add(tools.Move, "Move or rename one file after confirmation; the destination must not exist. Allowed root IDs: "+strings.Join(writable, ", "), "root", "path", "dest")
 		}
 	}
 	if t.LocalOnly {
@@ -109,12 +116,20 @@ func toolStepTitle(kind string) string {
 		return "浏览目录结构"
 	case tools.Find:
 		return "搜索项目文件"
+	case tools.Grep:
+		return "搜索文件内容"
 	case tools.Read:
 		return "读取文件内容"
+	case tools.Document:
+		return "解析文档内容"
 	case tools.Write:
 		return "写入文件"
 	case tools.Edit:
 		return "局部修改文件"
+	case tools.Delete:
+		return "删除文件"
+	case tools.Move:
+		return "移动文件"
 	case tools.Search:
 		return "联网搜索资料"
 	case tools.Web:
@@ -172,7 +187,7 @@ func (c *Controller) prepare(j *job, t *store.Task) (providers.Request, error) {
 	if err != nil {
 		return req, err
 	}
-	size := historyTokens(turns, summary) + estimateTokens(string(fixed)) + estimateTokens(req.Messages[0].Content) + estimateTokens(t.Prompt)
+	size := historyTokens(turns, summary) + estimateTokens(string(fixed)) + estimateTokens(req.Messages[0].Content) + estimateTokens(t.Prompt) + attachmentTokens(t.Attachments)
 	if len(turns) > 0 && (t.CarryFrom != "" || len(turns) > maxHistoryTurns || limit > 0 && size > limit) {
 		if err := c.condense(j, t, turns, summary); err != nil {
 			return req, err
@@ -244,12 +259,26 @@ func (c *Controller) prepare(j *job, t *store.Task) (providers.Request, error) {
 			return req, err
 		}
 	}
+	if len(t.Attachments) > 0 {
+		req.Scope = append(req.Scope, "附件")
+		for _, a := range t.Attachments {
+			prompt.WriteString("\n附件（仅供参考）[" + a.Name + "]：" + a.Text)
+		}
+	}
 	setPlanStep(t, "answer", "running", "")
 	req.Messages = append(req.Messages, providers.Message{Role: "user", Content: prompt.String()})
 	if len(req.Tools) > 0 {
 		req.Scope = append(req.Scope, "工具定义及授权范围")
 	}
 	return req, nil
+}
+
+func attachmentTokens(list []store.Attachment) int {
+	total := 0
+	for _, a := range list {
+		total += estimateTokens(a.Text)
+	}
+	return total
 }
 
 func estimateTokens(text string) int {
@@ -382,7 +411,7 @@ func (c *Controller) consent(j *job, t *store.Task, req *providers.Request) (pro
 	}
 	a := store.Approval{
 		ID: rand.Text(), Kind: "cloud", Summary: "发送至 " + selected.BaseURL + " · " + selected.Model,
-		Detail: strings.Join(selected.Scope, "、") + "\n" + preview.String(), ExpiresAt: time.Now().UTC().Add(2 * time.Minute),
+		Detail: strings.Join(selected.Scope, "、") + "\n" + preview.String(),
 	}
 	decision := make(chan bool, 1)
 	if err := c.wait(j, t, a, decision); err != nil {
@@ -391,10 +420,8 @@ func (c *Controller) consent(j *job, t *store.Task, req *providers.Request) (pro
 	select {
 	case <-j.ctx.Done():
 		return providers.Selection{}, 0, j.ctx.Err()
-	case <-time.After(time.Until(a.ExpiresAt)):
-		return providers.Selection{}, 0, tools.ErrExpired
 	case allow := <-decision:
-		if !allow || !time.Now().Before(a.ExpiresAt) {
+		if !allow {
 			resolveWaitingStep(t, false)
 			return providers.Selection{}, 0, providers.ErrConsent
 		}
@@ -420,6 +447,7 @@ func (c *Controller) execute(j *job, t *store.Task) error {
 	// Let the model work around failed reads in read-only exchanges. Never
 	// replay a batch or continue past a failed approval or side effect.
 	failedTurns := 0
+	nudged := false
 	for turn := range maxTurns {
 		last := turn == maxTurns-1
 		if last {
@@ -494,8 +522,23 @@ func (c *Controller) execute(j *job, t *store.Task) error {
 			return saveErr
 		}
 		c.recordTurnUsage(t, selected, reported, estPrompt, t.Answer[start:], reply.ToolCalls, err)
-		if err != nil || len(reply.ToolCalls) == 0 {
+		if err != nil {
 			return err
+		}
+		if len(reply.ToolCalls) == 0 {
+			if strings.TrimSpace(t.Answer[start:]) != "" {
+				return nil
+			}
+			// A local model sometimes stops after a thinking-only turn and
+			// never writes the answer. Ask once more before failing the task,
+			// so the user never gets a blank answer marked as completed.
+			if nudged || last {
+				return errEmptyAnswer
+			}
+			nudged = true
+			req.Messages = append(req.Messages, providers.Message{Role: "user", Content: emptyAnswerNotice})
+			setPlanStep(t, "answer", "pending", "")
+			continue
 		}
 		if last {
 			return errLimit
@@ -548,7 +591,7 @@ func (c *Controller) tool(j *job, t *store.Task, call providers.ToolCall, stepID
 	}
 	op.Kind = call.Name
 	insertPlanStepBeforeAnswer(t, store.PlanStep{ID: stepID, Title: toolStepTitle(op.Kind), Status: "running"})
-	if j.workdir != nil && (op.Kind == tools.Read || op.Kind == tools.List || op.Kind == tools.Write || op.Kind == tools.Edit || op.Kind == tools.Find) {
+	if j.workdir != nil && (op.Kind == tools.Read || op.Kind == tools.List || op.Kind == tools.Write || op.Kind == tools.Edit || op.Kind == tools.Find || op.Kind == tools.Grep || op.Kind == tools.Delete || op.Kind == tools.Move || op.Kind == tools.Document) {
 		// Accept legacy calls only for the exact bound ID. Never map a
 		// different explicit root to this project or use it as a fallback.
 		if op.Root != "" && op.Root != j.workdir.Root {
@@ -570,7 +613,7 @@ func (c *Controller) tool(j *job, t *store.Task, call providers.ToolCall, stepID
 		return "", err
 	}
 	result, err := j.policy.engine.Execute(j.ctx, scope, op, func(a tools.Approval) {
-		if e := c.wait(j, t, store.Approval{ID: a.ID, Kind: a.Kind, Summary: a.Summary, Detail: a.Detail, ExpiresAt: a.ExpiresAt.UTC()}, nil); e != nil {
+		if e := c.wait(j, t, store.Approval{ID: a.ID, Kind: a.Kind, Summary: a.Summary, Detail: a.Detail}, nil); e != nil {
 			j.cancel()
 		}
 	})

@@ -68,7 +68,7 @@
 }
 .folder-list > button + button, .folder-grant + .folder-grant { border-top: 1px solid var(--fog); }
 .folder-list button:focus-visible { outline-offset: -3px; }
-.folder-list > button:hover { background: #f1f9f5; }
+.folder-list > button:hover { background: var(--hover-soft); }
 .folder-list button span { white-space: normal; margin-right: auto; }
 .folder-list button svg:first-child { color: var(--accent); fill: var(--tint); width: 20px; height: 20px; }
 .folder-list button svg:last-child { width: 15px; color: var(--muted); }
@@ -98,9 +98,9 @@
   padding: 11px 14px;
   border-radius: 14px;
   background: var(--tint);
-  border: 1px solid #cce3d7;
+  border: 1px solid var(--accent-line);
   font-size: 13.5px;
-  color: #164e41;
+  color: var(--accent-ink);
 }
 .project-notice > span {
   display: flex;

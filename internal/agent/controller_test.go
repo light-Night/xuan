@@ -179,6 +179,43 @@ func TestPlanAndWriteRequireBoundApproval(t *testing.T) {
 	}
 }
 
+func TestCompletedTaskSuggestsMemories(t *testing.T) {
+	mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.Copy(io.Discard, r.Body)
+		io.WriteString(w, `{"done":true,"message":{"content":"好的。"}}`+"\n")
+	}))
+	defer mock.Close()
+	c, d := controller(t)
+	ctx := t.Context()
+	cfg := c.Config()
+	cfg.Models = []providers.Endpoint{{ID: "local", Kind: providers.Ollama, Model: "mock", BaseURL: mock.URL}}
+	if err := c.Configure(ctx, cfg); err != nil {
+		t.Fatal(err)
+	}
+	started, err := c.Start(ctx, d, Spec{Prompt: "请记住我习惯用中文回答。", LocalOnly: true, AutoRun: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitStatus(t, c, d, started.ID, "completed")
+	// The suggestion is written after the final task state, so poll briefly.
+	var candidates []knowledge.MemoryCandidate
+	for range 100 {
+		if candidates, err = c.Knowledge.ListCandidates(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if len(candidates) > 0 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if len(candidates) != 1 || candidates[0].Text != "请记住我习惯用中文回答" {
+		t.Fatalf("candidates: %+v", candidates)
+	}
+	if memories, err := c.Knowledge.ListMemories(ctx); err != nil || len(memories) != 0 {
+		t.Fatalf("suggestion was auto-confirmed: %+v %v", memories, err)
+	}
+}
+
 func TestCloudHistoryRequiresConsentAndRevocationCancels(t *testing.T) {
 	c, d := controller(t)
 	ctx := t.Context()

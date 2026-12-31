@@ -6,6 +6,7 @@ import { Conversation } from './Conversation'
 import { ConversationManager } from './ConversationManager'
 import { Knowledge, Memories, Skills } from './Library'
 import { ModelSettings } from './ModelSettings'
+import { Schedules } from './Schedules'
 import { buildThreads, getContextStatus, getProjectNewChatState } from './threads'
 import { applyEvent } from './useTasks'
 import { Workspace } from './Workspace'
@@ -80,6 +81,31 @@ it('limits task permissions to the device and drops external choices on returnin
   })
 })
 
+it('reads text attachments, rejects binaries and sends them with the task', async () => {
+  const api = vi.fn().mockResolvedValue(task)
+  const created = vi.fn()
+  render(<Composer api={api} session={session} ready created={created} />)
+  const picker = screen.getByTestId('attachment-input')
+  fireEvent.change(picker, { target: { files: [new File(['读书会每周三'], '笔记.md', { type: 'text/markdown' })] } })
+  expect((await screen.findByTestId('attachment-chip')).textContent).toBe('笔记.md')
+  fireEvent.change(picker, { target: { files: [new File(['\u0000binary'], 'logo.png')] } })
+  await screen.findByText(/不是文本文件/)
+  fireEvent.change(picker, { target: { files: [new File([new Uint8Array(64 * 1024 + 1)], '大文件.txt')] } })
+  await screen.findByText(/超过 64KB/)
+  fireEvent.click(screen.getByLabelText('移除附件 笔记.md'))
+  expect(screen.queryByTestId('attachment-chip')).toBeNull()
+
+  fireEvent.change(picker, { target: { files: [new File(['读书会每周三'], '笔记.md', { type: 'text/markdown' })] } })
+  await screen.findByTestId('attachment-chip')
+  fireEvent.change(screen.getByTestId('prompt'), { target: { value: '看看附件' } })
+  fireEvent.click(screen.getByTestId('create'))
+  await waitFor(() => expect(created).toHaveBeenCalledWith(task))
+  expect(api).toHaveBeenCalledWith('tasks', 'POST', expect.objectContaining({
+    prompt: '看看附件', attachments: [{ name: '笔记.md', text: '读书会每周三' }],
+  }))
+  expect(screen.queryByTestId('attachment-chip')).toBeNull()
+})
+
 it('keeps foreign tasks read-only and does not fetch remote content from answers', () => {
   const foreign = { ...task, deviceId: 'elsewhere', answer: '![x](https://example.org/image)' }
   render(<Conversation task={foreign} tasks={[foreign]} api={vi.fn()} session={session}
@@ -125,22 +151,16 @@ it('discards stale folder results and submits the current folder binding only', 
   })))
 })
 
-it('binds a decision to the current approval and disables expired requests', async () => {
+it('binds a decision to the current approval and keeps it pending until decided', async () => {
   const api = vi.fn().mockResolvedValue({ ok: true })
-  const approval = {
-    id: 'a', kind: 'write', summary: '保存', detail: '+ 文件内容',
-    expiresAt: new Date(Date.now() + 60_000).toISOString(),
-  }
+  const approval = { id: 'a', kind: 'write', summary: '保存', detail: '+ 文件内容' }
   const waiting = { ...task, status: 'waiting' as const, approval }
   const props = { api, session, tasks: [waiting], ready: true, created: vi.fn(), open: vi.fn() }
-  const { rerender } = render(<Conversation task={waiting} {...props} />)
+  render(<Conversation task={waiting} {...props} />)
+  expect(screen.getByTestId('approve')).toHaveProperty('disabled', false)
   fireEvent.click(screen.getByTestId('deny'))
   expect(api).toHaveBeenCalledWith('tasks/1/approve', 'POST', { id: 'a', allow: false })
   await waitFor(() => expect(screen.getByTestId('deny')).toHaveProperty('disabled', false))
-  const expired = { ...approval, id: 'b', expiresAt: new Date(0).toISOString() }
-  rerender(<Conversation task={{ ...waiting, approval: expired }} {...props} />)
-  expect(screen.getByTestId('approve')).toHaveProperty('disabled', true)
-  expect(screen.getByTestId('deny')).toHaveProperty('disabled', true)
 })
 
 it('requires inherited permissions and explicitly continues a completed task', async () => {
@@ -172,6 +192,7 @@ it('applies deltas in place and replaces the streamed text with the final snapsh
 it('creates, edits and deletes explicit memories', async () => {
   const api = vi.fn()
     .mockResolvedValueOnce({ memories: [] })
+    .mockResolvedValueOnce({ candidates: [] })
     .mockResolvedValueOnce({ id: '1', text: '简短回答' })
     .mockResolvedValueOnce({ id: '1', text: '提供示例' })
     .mockResolvedValueOnce({ ok: true })
@@ -188,9 +209,24 @@ it('creates, edits and deletes explicit memories', async () => {
   fireEvent.click(screen.getByText('确认删除'))
   await screen.findByText('还没有保存的记忆')
   expect(api.mock.calls).toEqual([
-    ['memories'], ['memories', 'POST', { text: '简短回答' }],
+    ['memories'], ['memory-candidates'], ['memories', 'POST', { text: '简短回答' }],
     ['memories/1', 'PUT', { text: '提供示例' }], ['memories/1', 'DELETE'],
   ])
+})
+
+it('confirms suggested memory candidates only after the user approves', async () => {
+  const api = vi.fn()
+    .mockResolvedValueOnce({ memories: [] })
+    .mockResolvedValueOnce({
+      candidates: [{ id: 'c1', taskId: 't1', text: '记住我习惯用中文回答', createdAt: '2026-12-20T01:00:00Z', status: 'pending' }],
+    })
+    .mockResolvedValueOnce({ id: '1', text: '记住我习惯用中文回答' })
+  render(<Memories api={api} session={session} />)
+  await screen.findByText('记住我习惯用中文回答')
+  fireEvent.click(screen.getByText('记住'))
+  await waitFor(() => expect(api).toHaveBeenCalledWith('memory-candidates/c1', 'POST', { confirm: true }))
+  await waitFor(() => expect(screen.queryByText('记住')).toBeNull())
+  expect(screen.getByText('记住我习惯用中文回答')).toBeTruthy()
 })
 
 it('searches only the selected directory and renders citation provenance', async () => {
@@ -265,7 +301,7 @@ it('renders multi-turn conversation in one thread, guides new project chat when 
   expect(screen.getByTestId('context-banner')).toBeTruthy()
 
   fireEvent.click(screen.getByTestId('new-project-chat'))
-  expect(onNewChat).toHaveBeenCalledWith(project, t2)
+  expect(onNewChat).toHaveBeenCalledWith(project, t2, undefined)
 
   fireEvent.click(screen.getByText('压缩并继续'))
   await waitFor(() => expect(created).toHaveBeenCalled())
@@ -278,6 +314,19 @@ it('renders multi-turn conversation in one thread, guides new project chat when 
   await waitFor(() => expect(api).toHaveBeenCalledWith('tasks/t2?thread=1', 'DELETE'))
   expect(onDelete).toHaveBeenCalledWith(['t1', 't2'])
   expect(open).toHaveBeenCalledWith()
+})
+
+it('starts a new project chat from a failed turn with the previous prompt and task carried', () => {
+  const project = { id: 'p1', name: '知识库整理', root: 'notes', path: '' }
+  const failed: Task = {
+    ...task, id: 'f1', prompt: '帮我完善 pg 库常用命令', status: 'failed',
+    error: 'tool: approval expired', project, permissions: ['read'], roots: ['notes'],
+  }
+  const onNewChat = vi.fn()
+  render(<Conversation task={failed} tasks={[failed]} api={vi.fn().mockResolvedValue({ ok: true })}
+    session={session} ready created={vi.fn()} open={vi.fn()} onNewChat={onNewChat} />)
+  fireEvent.click(screen.getByText('在项目下发起新对话'))
+  expect(onNewChat).toHaveBeenCalledWith(project, failed, '帮我完善 pg 库常用命令')
 })
 
 it('guides users to continue an existing project conversation when context is sufficient', () => {
@@ -466,6 +515,46 @@ it('creates and deletes custom skills while keeping built-in skills read-only', 
     ['skills', 'POST', { name: '竞品分析', description: '', keywords: ['竞品', '对比'], instructions: '做竞品分析', scaffold: '' }],
     ['skills/c1', 'DELETE'],
   ])
+})
+
+it('schedules unattended read-only runs and can run or delete a stored plan', async () => {
+  const saved = {
+    id: 's1', deviceId: 'here', cron: '0 9 * * *', prompt: '生成日报', model: '', localOnly: true,
+    permissions: ['read'], roots: [], unattended: true, enabled: true,
+    nextRunAt: '2026-12-31T09:00:00Z', createdAt: '2026-12-31T08:00:00Z',
+  }
+  const api = vi.fn()
+    .mockResolvedValueOnce({ schedules: [] })
+    .mockResolvedValueOnce({ projects: [] })
+    .mockResolvedValueOnce(saved)
+    .mockResolvedValueOnce({ ok: true })
+    .mockResolvedValueOnce({ schedules: [saved] })
+    .mockResolvedValueOnce({ ok: true })
+  render(<Schedules api={api} session={session} />)
+
+  fireEvent.click(await screen.findByText('新建定时任务'))
+  // Unattended is the default: external grants stay disabled until it is turned off.
+  expect(screen.getByTestId('schedule-permission-network')).toHaveProperty('disabled', true)
+  fireEvent.click(screen.getByTestId('schedule-unattended'))
+  expect(screen.getByTestId('schedule-permission-network')).toHaveProperty('disabled', false)
+  expect(screen.getByTestId('schedule-local-only')).toHaveProperty('disabled', false)
+  fireEvent.click(screen.getByTestId('schedule-unattended'))
+  expect(screen.getByTestId('schedule-permission-network')).toHaveProperty('disabled', true)
+
+  fireEvent.change(screen.getByLabelText('任务内容'), { target: { value: '生成日报' } })
+  fireEvent.click(screen.getByText('保存计划'))
+  await screen.findByText('生成日报')
+  expect(api).toHaveBeenCalledWith('schedules', 'POST', {
+    cron: '0 9 * * *', prompt: '生成日报', model: '', permissions: ['read'], roots: [],
+    projectId: '', unattended: true, localOnly: true, enabled: true,
+  })
+
+  fireEvent.click(screen.getByText('立即运行'))
+  await waitFor(() => expect(api).toHaveBeenCalledWith('schedules/s1/run', 'POST'))
+
+  fireEvent.click(screen.getByText('删除'))
+  fireEvent.click(screen.getByText('确认删除'))
+  await waitFor(() => expect(api).toHaveBeenCalledWith('schedules/s1', 'DELETE'))
 })
 
 it('counts only turns after the latest notes and keeps a conversation usable when compressing fails', () => {

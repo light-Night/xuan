@@ -41,18 +41,27 @@ type Skill struct {
 	BuiltIn      bool     `json:"builtin"`
 }
 
+// Attachment is text the user handed over with one turn. It lives inside the
+// task snapshot so a retry or an edit reproduces the same prompt, and it
+// inherits the task's visibility instead of granting access to a file path.
+type Attachment struct {
+	Name string `json:"name"`
+	Text string `json:"text"`
+}
+
 type Task struct {
-	ID          string   `json:"id"`
-	DeviceID    string   `json:"deviceId"`
-	ParentID    string   `json:"parentId"`
-	Project     *Project `json:"project,omitempty"`
-	Prompt      string   `json:"prompt"`
-	Model       string   `json:"model"`
-	LocalOnly   bool     `json:"localOnly"`
-	Permissions []string `json:"permissions"`
-	Roots       []string `json:"roots"`
-	UseMemory   bool     `json:"useMemory"`
-	Fast        bool     `json:"fast,omitempty"`
+	ID          string       `json:"id"`
+	DeviceID    string       `json:"deviceId"`
+	ParentID    string       `json:"parentId"`
+	Project     *Project     `json:"project,omitempty"`
+	Prompt      string       `json:"prompt"`
+	Attachments []Attachment `json:"attachments,omitempty"`
+	Model       string       `json:"model"`
+	LocalOnly   bool         `json:"localOnly"`
+	Permissions []string     `json:"permissions"`
+	Roots       []string     `json:"roots"`
+	UseMemory   bool         `json:"useMemory"`
+	Fast        bool         `json:"fast,omitempty"`
 	// Compact marks a turn that only condenses the conversation before it.
 	Compact bool `json:"compact,omitempty"`
 	// CarryFrom names the last turn of another conversation to take notes from.
@@ -82,11 +91,10 @@ type Citation struct {
 }
 
 type Approval struct {
-	ID        string    `json:"id"`
-	Kind      string    `json:"kind"`
-	Summary   string    `json:"summary"`
-	Detail    string    `json:"detail"`
-	ExpiresAt time.Time `json:"expiresAt"`
+	ID      string `json:"id"`
+	Kind    string `json:"kind"`
+	Summary string `json:"summary"`
+	Detail  string `json:"detail"`
 }
 
 type Event struct {
@@ -158,6 +166,25 @@ func Open(path string) (*Store, error) {
 			scaffold TEXT NOT NULL,
 			created_at INTEGER NOT NULL
 		);
+		CREATE TABLE IF NOT EXISTS schedules(
+			id TEXT PRIMARY KEY,
+			device_id TEXT NOT NULL,
+			cron TEXT NOT NULL,
+			prompt TEXT NOT NULL,
+			model TEXT NOT NULL,
+			local_only INTEGER NOT NULL,
+			permissions TEXT NOT NULL,
+			roots TEXT NOT NULL,
+			project_id TEXT NOT NULL,
+			unattended INTEGER NOT NULL,
+			enabled INTEGER NOT NULL,
+			next_run_at INTEGER NOT NULL,
+			last_run_at INTEGER NOT NULL,
+			last_task_id TEXT NOT NULL,
+			last_status TEXT NOT NULL,
+			created_at INTEGER NOT NULL
+		);
+		CREATE INDEX IF NOT EXISTS schedules_due ON schedules(enabled, next_run_at);
 	`)
 	if err == nil {
 		err = s.recover()

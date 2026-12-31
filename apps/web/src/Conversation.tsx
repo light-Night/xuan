@@ -3,13 +3,13 @@ import Markdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import {
   AlertTriangle, Check, ChevronDown, Circle, FileClock, FolderOpen, ListChecks, LoaderCircle,
-  Minimize2, Play, Plus, ShieldAlert, Square, Trash2, X,
+  Minimize2, PencilLine, Play, Plus, RefreshCw, ShieldAlert, Square, Trash2, X,
 } from 'lucide-react'
 import {
   describeError, errorText, formatCompactTokens, formatTime, grants, projectPath,
   statuses, taskPath, type Audit, type Client, type PlanStep, type Project, type Task,
 } from './api'
-import { Citations, CopyButton, Countdown, ErrorNote, Modal } from './Shared'
+import { Citations, CopyButton, ErrorNote, Modal } from './Shared'
 import { Composer } from './Composer'
 import { findThread, getContextStatus } from './threads'
 import type { PageProps } from './Workspace'
@@ -141,7 +141,7 @@ type Props = PageProps & {
   created: (task: Task) => void
   open: (task?: Task) => void
   onDelete?: (ids: string[]) => void
-  onNewChat?: (project?: Project, carry?: Task) => void
+  onNewChat?: (project?: Project, carry?: Task, prompt?: string) => void
 }
 
 export function Conversation({ task, tasks, api, session, ready, created, open, onDelete, onNewChat }: Props) {
@@ -150,6 +150,7 @@ export function Conversation({ task, tasks, api, session, ready, created, open, 
   const [busy, setBusy] = useState(false)
   const [deleting, setDeleting] = useState(false)
   const [error, setError] = useState('')
+  const [editing, setEditing] = useState('')
   const scroller = useRef<HTMLDivElement>(null)
   const following = useRef(true)
 
@@ -208,8 +209,8 @@ export function Conversation({ task, tasks, api, session, ready, created, open, 
     }
   }
 
-  function startNewChat(carry?: Task) {
-    if (onNewChat) onNewChat(thread.project, carry)
+  function startNewChat(carry?: Task, prompt?: string) {
+    if (onNewChat) onNewChat(thread.project, carry, prompt)
     else open()
   }
 
@@ -227,6 +228,36 @@ export function Conversation({ task, tasks, api, session, ready, created, open, 
     } finally {
       setBusy(false)
     }
+  }
+
+  // A finished turn can be continued with the same question; a failed turn is
+  // retried against the turn it hangs from. Either way the parent chain holds.
+  function chain(turn: Task) {
+    return turn.status === 'completed' ? turn : thread.turns.find(t => t.id === turn.parentId)
+  }
+
+  async function regenerate(turn: Task) {
+    setBusy(true)
+    setError('')
+    try {
+      created(await api<Task>('tasks', 'POST', {
+        prompt: turn.prompt, parentId: turn.status === 'completed' ? turn.id : turn.parentId,
+        model: turn.model, localOnly: turn.localOnly, permissions: turn.permissions,
+        roots: turn.roots.filter(id => session.roots.some(r => r.id === id)),
+        useMemory: turn.useMemory, autoRun: true,
+        ...(turn.attachments?.length ? { attachments: turn.attachments } : {}),
+        ...(turn.project && { projectId: turn.project.id }),
+      }))
+    } catch (e) {
+      setError(errorText(e))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  function submitEdit(next: Task) {
+    setEditing('')
+    created(next)
   }
 
   const disabled = busy || !ready
@@ -273,6 +304,8 @@ export function Conversation({ task, tasks, api, session, ready, created, open, 
             || turn.useMemory !== prev?.useMemory
             || JSON.stringify(turn.roots) !== JSON.stringify(prev?.roots)
             || turn.skill?.id !== prev?.skill?.id
+          const chained = chain(turn)
+          const reworkable = !turn.compact && !turnActive && !!chained
           return <div className="turn" key={turn.id} data-turn={idx + 1}>
             {idx > 0 && <div className="turn-sep" aria-hidden="true"><span>第 {idx + 1} 轮</span></div>}
             <div className="bubble">{turn.prompt}</div>
@@ -283,9 +316,17 @@ export function Conversation({ task, tasks, api, session, ready, created, open, 
                 {turn.usage && turn.usage.totalTokens > 0 &&
                   ` · ${formatCompactTokens(turn.usage.totalTokens)} tokens${turn.usage.estimated ? '（估算）' : ''}`}
               </span>
-              {!isLatest && <button className="text-btn turn-audit" onClick={() => setAuditTask(turn)}>
-                <FileClock />审计
-              </button>}
+              <span className="turn-actions">
+                {reworkable && <button className="text-btn turn-action" data-testid={`edit-turn-${idx + 1}`}
+                  disabled={disabled} title="修改这一轮的内容，作为新一轮发出"
+                  onClick={() => setEditing(id => id === turn.id ? '' : turn.id)}><PencilLine />编辑</button>}
+                {reworkable && <button className="text-btn turn-action" data-testid={`regenerate-turn-${idx + 1}`}
+                  disabled={disabled} title={turn.status === 'completed' ? '用同样的内容再问一次' : '重试这一轮'}
+                  onClick={() => regenerate(turn)}><RefreshCw />重新生成</button>}
+                {!isLatest && <button className="text-btn turn-audit" onClick={() => setAuditTask(turn)}>
+                  <FileClock />审计
+                </button>}
+              </span>
             </div>
             {turn.reason && <p className="reason">{turn.reason}</p>}
             {showTags && <div className="tags">
@@ -321,17 +362,23 @@ export function Conversation({ task, tasks, api, session, ready, created, open, 
               <h3><ShieldAlert />操作审批 · {grants[turn.approval.kind] || turn.approval.kind}</h3>
               <p>{turn.approval.summary}</p>
               <pre dir="ltr">{turn.approval.detail}</pre>
-              <Countdown until={turn.approval.expiresAt}>{(expired, remaining) => <>
-                <p className="hint">{expired ? '审批已过期' : `仅对本次操作有效 · 剩余 ${remaining}`}</p>
-                {turnOwner && <div className="row">
-                  <button data-testid="deny" className="secondary" disabled={disabled || expired}
-                    onClick={() => action(turn, 'approve', { id: turn.approval!.id, allow: false })}><X />拒绝</button>
-                  <button data-testid="approve" className="primary" disabled={disabled || expired}
-                    onClick={() => action(turn, 'approve', { id: turn.approval!.id, allow: true })}><Check />批准本次</button>
-                </div>}
-              </>}</Countdown>
+              <p className="hint">仅对本次操作有效 · 等待你确认</p>
+              {turnOwner && <div className="row">
+                <button data-testid="deny" className="secondary" disabled={disabled}
+                  onClick={() => action(turn, 'approve', { id: turn.approval!.id, allow: false })}><X />拒绝</button>
+                <button data-testid="approve" className="primary" disabled={disabled}
+                  onClick={() => action(turn, 'approve', { id: turn.approval!.id, allow: true })}><Check />批准本次</button>
+              </div>}
             </section>}
             {turn.error && <ErrorNote message={describeError(turn.error)} />}
+            {editing === turn.id && chained && <div className="turn-edit" data-testid="turn-edit">
+              <div className="turn-edit-head">
+                <span><PencilLine />编辑第 {idx + 1} 轮并重发</span>
+                <button className="text-btn" onClick={() => setEditing('')}><X />取消</button>
+              </div>
+              <Composer key={turn.id} api={api} session={session} parent={chained}
+                initialPrompt={turn.prompt} initialAttachments={turn.attachments} ready={ready} created={submitEdit} />
+            </div>}
           </div>
         })}
         <ErrorNote message={error} />
@@ -348,7 +395,7 @@ export function Conversation({ task, tasks, api, session, ready, created, open, 
         {['stopped', 'interrupted', 'failed'].includes(status) && <>
           <p className="hint">未自动重试。已发生的外部操作无法回滚，请核对执行记录和实际结果。</p>
           <div className="row">
-            {thread.project && onNewChat && <button className="primary" onClick={() => startNewChat()}>
+            {thread.project && onNewChat && <button className="primary" onClick={() => startNewChat(latest, latest.prompt)}>
               <Plus />在项目下发起新对话
             </button>}
             <button className="secondary" onClick={() => open()}>返回新会话</button>

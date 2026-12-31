@@ -1,9 +1,9 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
 import {
   ArrowUp, ChevronDown, FilePenLine, Folder, History, Lightbulb, ListChecks, LoaderCircle,
-  LockKeyhole, MessageSquare, Orbit, ShieldCheck, SlidersHorizontal, Sparkles, X, Zap,
+  LockKeyhole, MessageSquare, Orbit, Paperclip, ShieldCheck, SlidersHorizontal, Sparkles, X, Zap,
 } from 'lucide-react'
-import { errorText, grants, projectPath, type Project, type Skill, type Task } from './api'
+import { errorText, grants, projectPath, type Attachment, type Project, type Skill, type Task } from './api'
 import { Projects } from './Projects'
 import { ErrorNote, Modal } from './Shared'
 import { getProjectNewChatState, type Thread } from './threads'
@@ -16,6 +16,12 @@ const examples = [
 ]
 const external = ['network', 'command', 'mcp', 'cloud']
 const externalTools = ['network', 'command', 'mcp']
+// Plain text only for now; the same limits are enforced again by the daemon.
+const maxAttachments = 8
+const maxAttachmentBytes = 64 << 10
+const maxAttachmentsBytes = 128 << 10
+
+const bytes = (text: string) => new Blob([text]).size
 
 function toggle(list: string[], value: string) {
   return list.includes(value) ? list.filter(v => v !== value) : [...list, value]
@@ -40,17 +46,22 @@ type Props = PageProps & {
   parent?: Task
   initialProject?: Project
   initialCarry?: Task
+  initialPrompt?: string
+  initialAttachments?: Attachment[]
   threads?: Thread[]
   open?: (task?: Task) => void
 }
 
-export function Composer({ api, session, parent, initialProject, initialCarry, threads, open, ready, created }: Props) {
+export function Composer({ api, session, parent, initialProject, initialCarry, initialPrompt, initialAttachments, threads, open, ready, created }: Props) {
   const textarea = useRef<HTMLTextAreaElement>(null)
+  const picker = useRef<HTMLInputElement>(null)
   const can = (name: string) => session.device.permissions.includes(name)
   const [carry, setCarry] = useState(initialCarry)
   // Both a follow-up and a carried conversation keep the grants of their source.
   const base = parent ?? carry
-  const [prompt, setPrompt] = useState('')
+  const [prompt, setPrompt] = useState(initialPrompt ?? '')
+  const [attachments, setAttachments] = useState<Attachment[]>(initialAttachments ?? [])
+  const [dropping, setDropping] = useState(false)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const [showScope, setShowScope] = useState(false)
@@ -76,6 +87,12 @@ export function Composer({ api, session, parent, initialProject, initialCarry, t
     })()
     return () => { closed = true }
   }, [api])
+  useEffect(() => {
+    if (!initialPrompt) return
+    const el = textarea.current
+    el?.focus()
+    el?.setSelectionRange(el.value.length, el.value.length)
+  }, [initialPrompt])
   const fixed = (name: string) => base?.permissions?.includes(name) || (!!project && name === 'read')
   const models = session.models.filter(m => m.local || can('cloud'))
   const available = models.filter(m => !localOnly || m.local)
@@ -103,6 +120,48 @@ export function Composer({ api, session, parent, initialProject, initialCarry, t
     [skills, slashRaw])
   const slashOpen = slashRaw !== null && matches.length > 0
   useEffect(() => { setSlashIndex(0) }, [slashRaw])
+
+  // The browser reads the file the user picked; the text travels with the task
+  // instead of granting the daemon access to a path outside the chosen roots.
+  async function addFiles(picked: FileList | null) {
+    if (!picked?.length) return
+    setError('')
+    const next = [...attachments]
+    let total = next.reduce((n, a) => n + bytes(a.text), 0)
+    for (const file of Array.from(picked)) {
+      if (next.length >= maxAttachments) {
+        setError(`附件最多 ${maxAttachments} 个。`)
+        break
+      }
+      if (file.size > maxAttachmentBytes) {
+        setError(`「${file.name}」超过 64KB，已跳过。`)
+        continue
+      }
+      let text: string
+      try {
+        text = await file.text()
+      } catch {
+        setError(`无法读取「${file.name}」。`)
+        continue
+      }
+      if (text.includes('\u0000')) {
+        setError(`「${file.name}」不是文本文件，一期只支持文本类附件。`)
+        continue
+      }
+      if (!text.trim()) {
+        setError(`「${file.name}」是空文件。`)
+        continue
+      }
+      const size = bytes(text)
+      if (total + size > maxAttachmentsBytes) {
+        setError('附件合计不能超过 128KB，已跳过。')
+        continue
+      }
+      total += size
+      next.push({ name: file.name, text })
+    }
+    setAttachments(next)
+  }
 
   function chooseSkill(next: Skill) {
     setSkill(next)
@@ -134,12 +193,14 @@ export function Composer({ api, session, parent, initialProject, initialCarry, t
       const task = await api<Task>('tasks', 'POST', {
         prompt: prompt.trim(), parentId: parent?.id || '', model: model.id, localOnly,
         permissions, roots: activeRoots, useMemory, autoRun: true,
+        ...(attachments.length > 0 && { attachments }),
         ...(fast && { fast: true }),
         ...(carry && { carryFrom: carry.id }),
         ...(skill && { skillId: skill.id }),
         ...(project && { projectId: project.id }),
       })
       setPrompt('')
+      setAttachments([])
       setSkill(undefined)
       created(task)
     } catch (e) {
@@ -171,7 +232,13 @@ export function Composer({ api, session, parent, initialProject, initialCarry, t
         <span><MessageSquare />该项目已有可用对话「{projectChatState.activeThread.title}」且上下文充足，请继续原对话；上下文不足时可新建。</span>
         {open && <button type="button" className="primary" onClick={() => open(projectChatState.activeThread!.latest)}>继续原对话</button>}
       </div>}
-      <form className="composer" onSubmit={submit}>
+      <form className={`composer${dropping ? ' dropping' : ''}`} onSubmit={submit}
+        onDragOver={e => { e.preventDefault(); setDropping(true) }}
+        onDragLeave={() => setDropping(false)}
+        onDrop={e => { e.preventDefault(); setDropping(false); void addFiles(e.dataTransfer?.files ?? null) }}>
+        <input ref={picker} type="file" multiple className="attachment-input" data-testid="attachment-input"
+          aria-label="添加附件"
+          onChange={e => { void addFiles(e.target.files); e.currentTarget.value = '' }} />
         {slashOpen && <div className="slash-menu" role="listbox" aria-label="技能" data-testid="skill-menu">
           {matches.map((s, i) => <button type="button" key={s.id} role="option" aria-selected={i === slashIndex}
             className={`slash-item${i === slashIndex ? ' active' : ''}`}
@@ -199,6 +266,13 @@ export function Composer({ api, session, parent, initialProject, initialCarry, t
               e.currentTarget.form?.requestSubmit()
             }
           }} />
+        {attachments.length > 0 && <div className="attachments" data-testid="attachments">
+          {attachments.map((a, i) => <span className="skill-chip" key={`${a.name}-${i}`} data-testid="attachment-chip" title={a.name}>
+            <Paperclip /><span className="truncate">{a.name}</span>
+            <button type="button" aria-label={`移除附件 ${a.name}`}
+              onClick={() => setAttachments(attachments.filter((_, j) => j !== i))}><X /></button>
+          </span>)}
+        </div>}
         {carry && <div className="skill-chip" data-testid="carry-chip" title="发送后会先整理上一段对话的要点，再回答问题">
           <History /><span className="truncate">带入上一段对话的要点：{carry.prompt}</span>
           <button type="button" aria-label="不带入上一段对话" onClick={() => setCarry(undefined)}><X /></button>
@@ -225,6 +299,10 @@ export function Composer({ api, session, parent, initialProject, initialCarry, t
           <button type="button" className="tool" data-testid="scope" onClick={() => setShowScope(true)}>
             <SlidersHorizontal />任务范围{count > 0 && <b>{count}</b>}
           </button>
+          <button type="button" className="tool" data-testid="attach" title="添加文本类附件，也可直接拖入输入框"
+            disabled={busy || blockedByExisting} onClick={() => picker.current?.click()}>
+            <Paperclip />附件{attachments.length > 0 && <b>{attachments.length}</b>}
+          </button>
           <button type="button" className={`tool${fast ? ' active' : ''}`} data-testid="fast-mode"
             aria-pressed={fast} title="跳过自动检索，直接快速作答"
             onClick={() => setFast(v => !v)}>
@@ -235,6 +313,7 @@ export function Composer({ api, session, parent, initialProject, initialCarry, t
             onClick={() => setShowScope(true)}>{localOnly ? <LockKeyhole /> : <ShieldCheck />}
             <span>{localOnly ? '仅本地' : '可外发'}</span></button>
           <button className="send" data-testid="create" title="发送" aria-label="发送"
+            onMouseDown={e => e.preventDefault()}
             disabled={!ready || !model || !prompt.trim() || busy || blockedByExisting}>
             {busy ? <LoaderCircle className="spin" /> : <ArrowUp />}
           </button>

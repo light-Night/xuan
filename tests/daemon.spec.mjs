@@ -113,7 +113,8 @@ test('a project with no citations can correct a guessed path, discover a templat
   await expect.poll(async () => (await api('GET', path)).status).toBe('waiting')
   const { requests } = xuan.model
   expect(requests[0].body.tools.map(t => [t.function.name, t.function.parameters.required])).toEqual([
-    ['list', ['path']], ['find', ['query']], ['read', ['path']], ['write', ['path', 'content']], ['edit', ['path', 'old_text', 'new_text']],
+    ['list', ['path']], ['find', ['query']], ['grep', ['query']], ['read', ['path']], ['document', ['path']],
+    ['write', ['path', 'content']], ['edit', ['path', 'old_text', 'new_text']], ['delete', ['path']], ['move', ['path', 'dest']],
   ])
   expect(requests[1].body.messages.at(-1).content).toContain('Error:')
   expect(JSON.parse(requests[2].body.messages.at(-1).content).entries).toEqual(['模板/'])

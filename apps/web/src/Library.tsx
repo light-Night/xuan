@@ -1,6 +1,6 @@
 import { useEffect, useState, type FormEvent } from 'react'
-import { BookOpen, Brain, Pencil, Plus, RefreshCw, Search, Sparkles, Trash2 } from 'lucide-react'
-import { errorText, type Citation, type Memory, type Skill } from './api'
+import { BookOpen, Brain, Check, Pencil, Plus, RefreshCw, Search, Sparkles, Trash2, X } from 'lucide-react'
+import { errorText, type Citation, type Memory, type MemoryCandidate, type Skill } from './api'
 import { Citations, ErrorNote } from './Shared'
 import type { PageProps } from './Workspace'
 
@@ -68,6 +68,7 @@ export function Knowledge({ api, session }: PageProps) {
 export function Memories({ api, session }: PageProps) {
   const allowed = session.device.permissions.includes('memory')
   const [items, setItems] = useState<Memory[]>([])
+  const [candidates, setCandidates] = useState<MemoryCandidate[]>([])
   const [draft, setDraft] = useState<Memory>()
   const [removing, setRemoving] = useState('')
   const [error, setError] = useState('')
@@ -75,12 +76,37 @@ export function Memories({ api, session }: PageProps) {
   useEffect(() => {
     if (!allowed) return
     let closed = false
-    api<{ memories: Memory[] }>('memories')
-      .then(data => { if (!closed) setItems(data.memories ?? []) })
+    Promise.all([
+      api<{ memories: Memory[] }>('memories'),
+      api<{ candidates: MemoryCandidate[] }>('memory-candidates'),
+    ])
+      .then(([memories, pending]) => {
+        if (closed) return
+        setItems(memories.memories ?? [])
+        setCandidates(pending.candidates ?? [])
+      })
       .catch(e => { if (!closed) setError(errorText(e)) })
       .finally(() => { if (!closed) setBusy(false) })
     return () => { closed = true }
   }, [allowed, api])
+
+  async function resolveCandidate(id: string, confirm: boolean) {
+    setBusy(true)
+    setError('')
+    try {
+      if (confirm) {
+        const saved = await api<Memory>(`memory-candidates/${encodeURIComponent(id)}`, 'POST', { confirm: true })
+        setItems([saved, ...items])
+      } else {
+        await api(`memory-candidates/${encodeURIComponent(id)}`, 'POST', { confirm: false })
+      }
+      setCandidates(candidates.filter(c => c.id !== id))
+    } catch (e) {
+      setError(errorText(e))
+    } finally {
+      setBusy(false)
+    }
+  }
 
   async function save(e: FormEvent) {
     e.preventDefault()
@@ -114,6 +140,16 @@ export function Memories({ api, session }: PageProps) {
   if (!allowed) return <p className="hint">此设备没有记忆权限，请在 Mac 上授权。</p>
   return <div className="stack">
     <p className="hint">记忆保存在 Mac 上，仅在任务范围中勾选「使用记忆」后提供给模型。删除不会移除历史回答中的内容。</p>
+    {!!candidates.length && <section className="stack">
+      <p className="hint"><Sparkles />是否记住这些？来自最近的任务，只有你确认后才会长期生效。</p>
+      {candidates.map(c => <article className="memory" key={c.id}>
+        <p>{c.text}</p>
+        <div className="row">
+          <button className="text-btn" disabled={busy || !!draft || !!removing} onClick={() => resolveCandidate(c.id, true)}><Check />记住</button>
+          <button className="text-btn" disabled={busy || !!draft || !!removing} onClick={() => resolveCandidate(c.id, false)}><X />忽略</button>
+        </div>
+      </article>)}
+    </section>}
     {draft ? <form onSubmit={save} className="stack">
       <textarea rows={4} autoFocus aria-label="记忆内容" placeholder="记录你的偏好或常用信息…"
         value={draft.text} onChange={e => setDraft({ ...draft, text: e.target.value })} />

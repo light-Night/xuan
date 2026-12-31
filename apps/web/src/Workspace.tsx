@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
-  BookOpen, Brain, ChevronDown, ChevronRight, ChevronUp, Ellipsis, FolderOpen, Folders,
-  History, LoaderCircle, LogOut, Menu, MessageSquare, MonitorSmartphone, PanelLeft, Plus,
-  Settings, ShieldCheck, SlidersHorizontal, Sparkles, Trash2, X,
+  BookOpen, Brain, ChevronDown, ChevronRight, ChevronUp, Clock, Ellipsis, FolderOpen, Folders,
+  History, LoaderCircle, LogOut, Menu, MessageSquare, MonitorSmartphone, Moon, PanelLeft, Plus,
+  Settings, ShieldCheck, SlidersHorizontal, Sparkles, Sun, Trash2, X,
 } from 'lucide-react'
 import {
   createClient, errorText, grants, statuses, taskPath,
@@ -11,14 +11,16 @@ import {
 import { useTasks } from './useTasks'
 import { Brand, ErrorNote, Modal } from './Shared'
 import { Knowledge, Memories, Skills } from './Library'
+import { Schedules } from './Schedules'
 import { Conversation } from './Conversation'
 import { Composer } from './Composer'
 import { ConversationManager } from './ConversationManager'
 import { FolderManager } from './FolderManager'
 import { ModelSettings } from './ModelSettings'
+import { useTheme } from './theme'
 import { buildThreads, getContextStatus, getProjectNewChatState, type Thread } from './threads'
 
-type Panel = 'memory' | 'knowledge' | 'device' | 'settings' | 'manage' | 'skills'
+type Panel = 'memory' | 'knowledge' | 'device' | 'settings' | 'manage' | 'skills' | 'schedules'
 export type PageProps = { api: Client; session: Session }
 const connections = { connecting: '连接中', online: 'Mac 已连接', retry: '正在重连' }
 
@@ -53,6 +55,7 @@ export function Workspace({ session, refresh, unpair }: {
 }) {
   const api = useMemo(() => createClient(session.csrf, unpair), [session.csrf, unpair])
   const { tasks, connection, addTask, removeTasks } = useTasks(api, refresh)
+  const { theme, toggle: toggleTheme } = useTheme()
   const [savedProjects, setSavedProjects] = useState<Project[]>([])
   const [collapsed, setCollapsed] = useState<Set<string>>(() => new Set())
   const [panel, setPanel] = useState<Panel>()
@@ -61,6 +64,7 @@ export function Workspace({ session, refresh, unpair }: {
   const [draft, setDraft] = useState(0)
   const [draftProject, setDraftProject] = useState<Project>()
   const [draftCarry, setDraftCarry] = useState<Task>()
+  const [draftPrompt, setDraftPrompt] = useState<string>()
   const [deleteTarget, setDeleteTarget] = useState<Thread>()
   const [deleting, setDeleting] = useState(false)
   const [deleteError, setDeleteError] = useState('')
@@ -143,14 +147,16 @@ export function Workspace({ session, refresh, unpair }: {
     if (!task) {
       setDraftProject(undefined)
       setDraftCarry(undefined)
+      setDraftPrompt(undefined)
       setDraft(n => n + 1)
     }
   }
 
-  function startChat(project?: Project, carry?: Task) {
+  function startChat(project?: Project, carry?: Task, prompt?: string) {
     navigate('')
     setDraftProject(project)
     setDraftCarry(carry)
+    setDraftPrompt(prompt)
     setDraft(n => n + 1)
   }
 
@@ -158,6 +164,7 @@ export function Workspace({ session, refresh, unpair }: {
     addTask(task)
     setDraftProject(undefined)
     setDraftCarry(undefined)
+    setDraftPrompt(undefined)
     open(task)
   }
 
@@ -219,6 +226,7 @@ export function Workspace({ session, refresh, unpair }: {
       <button onClick={() => show('knowledge')}><BookOpen />知识库</button>
       <button onClick={() => show('memory')}><Brain />长期记忆</button>
       <button onClick={() => show('skills')} data-testid="open-skills"><Sparkles />技能</button>
+      <button onClick={() => show('schedules')} data-testid="open-schedules"><Clock />定时任务</button>
     </nav>
     <div className="recent">
       {!!projectGroups.length && <section className="sidebar-section" aria-label="项目对话">
@@ -294,6 +302,11 @@ export function Workspace({ session, refresh, unpair }: {
           {currentThread ? currentThread.title : draftProject ? `${draftProject.name} · 新对话` : '新会话'}
         </strong>
         <span className={`connection ${connection}`} role="status"><span className="dot" />{connections[connection]}</span>
+        <button className="icon" data-testid="toggle-theme" onClick={toggleTheme}
+          aria-label={theme === 'dark' ? '切换到浅色模式' : '切换到深色模式'}
+          title={theme === 'dark' ? '切换到浅色模式' : '切换到深色模式'}>
+          {theme === 'dark' ? <Sun /> : <Moon />}
+        </button>
         <button className="icon" aria-label="设备与权限" onClick={() => show('device')}>
           <ShieldCheck className="desktop" /><Ellipsis className="mobile" />
         </button>
@@ -304,10 +317,10 @@ export function Workspace({ session, refresh, unpair }: {
         : hash.startsWith('#task=') ? <div className="center">{ready ? '找不到此会话' : '正在同步会话…'}
           <button className="secondary" onClick={() => open()}>新会话</button></div>
         : <Composer key={`${draft}-${draftProject?.id ?? ''}`} api={api} session={session} ready={ready}
-          created={created} initialProject={draftProject} initialCarry={draftCarry} threads={threads} open={open} />}
+          created={created} initialProject={draftProject} initialCarry={draftCarry} initialPrompt={draftPrompt} threads={threads} open={open} />}
     </main>
     </FolderManager>
-    {panel && <Modal title={{ memory: '长期记忆', knowledge: '知识库', device: '设备与权限', settings: '设置', manage: '管理对话', skills: '技能' }[panel]} close={dismiss}>
+    {panel && <Modal title={{ memory: '长期记忆', knowledge: '知识库', device: '设备与权限', settings: '设置', manage: '管理对话', skills: '技能', schedules: '定时任务' }[panel]} close={dismiss}>
       {panel === 'settings' && <ModelSettings session={session} api={api} refresh={refresh}
         device={() => show('device')} folders={() => {
           dismiss()
@@ -316,6 +329,7 @@ export function Workspace({ session, refresh, unpair }: {
       {panel === 'knowledge' && <Knowledge session={session} api={api} />}
       {panel === 'memory' && <Memories session={session} api={api} />}
       {panel === 'skills' && <Skills session={session} api={api} />}
+      {panel === 'schedules' && <Schedules session={session} api={api} />}
       {panel === 'device' && <Device session={session} api={api} done={() => unpair('')} />}
       {panel === 'manage' && <ConversationManager api={api} session={session} threads={threads}
         currentThreadId={currentThread?.id} open={open} onDeleted={removeTasks} close={dismiss} />}

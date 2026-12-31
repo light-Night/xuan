@@ -18,7 +18,7 @@ Same-origin cookies, `Content-Type: application/json` and `Origin` on POST/PUT/D
 * GET `/api/memories` → `{"memories":[{"id":"…","text":"…"}]}`. POST `/api/memories` and PUT `/api/memories/{id}` `{"text":"…"}` → `{id,text}`; DELETE `/api/memories/{id}`. GET `/api/search?q=…&root=notes` → `{"citations":[Citation,…]}`.
 
 ```json
-{"id":"…","deviceId":"…","parentId":"","prompt":"…","model":"local","localOnly":true,"permissions":["read"],"roots":["notes"],"useMemory":false,"steps":["…"],"status":"planned","reason":"…","answer":"","error":"","createdAt":"…","updatedAt":"…","citations":[{"root":"notes","path":"day.md","paragraph":2,"text":"…"}],"approval":{"id":"…","kind":"write","summary":"…","detail":"diff or outgoing data","expiresAt":"…"}}
+{"id":"…","deviceId":"…","parentId":"","prompt":"…","model":"local","localOnly":true,"permissions":["read"],"roots":["notes"],"useMemory":false,"steps":["…"],"status":"planned","reason":"…","answer":"","error":"","createdAt":"…","updatedAt":"…","citations":[{"root":"notes","path":"day.md","paragraph":2,"text":"…"}],"approval":{"id":"…","kind":"write","summary":"…","detail":"diff or outgoing data"}}
 ```
 
 Task `approval` null when absent or viewed by a different device. Status `planned|running|waiting|completed|failed|stopped|interrupted`. Local only disables network, cloud, MCP and command. Each cloud request needs separate approval, including requests containing just the prompt and plan, and each follow-up containing tool results. Sharing and continuing a task require at least its task permissions and `memory` if used. `read` plus selected roots enables automatic retrieval. `memory` is required for memory CRUD; `read` for keyword search (omit `root` to search all authorized folders).
@@ -33,7 +33,7 @@ Keyword search and automatic retrieval match file and folder names as well as te
 
 A task may use up to 24 model turns; the last one asks for an answer without further tools. It may work for one hour, excluding time spent waiting for approval. A model request fails after ten minutes without any data; there is no limit on the total length of a response that keeps streaming.
 
-Other tools are `search(query)`, `web(url)`, `command(name,args)` and `mcp(server,name,arguments)`. Only the selected, authorized tools are advertised. Approvals last two minutes and are not restored after restart. An interrupted task is never resumed automatically; verify external effects before retrying.
+Other tools are `search(query)`, `web(url)`, `command(name,args)` and `mcp(server,name,arguments)`. Only the selected, authorized tools are advertised. An approval stays pending until you decide; stopping the task, revoking the device or restarting the daemon ends it, and it is not restored after restart. An interrupted task is never resumed automatically; verify external effects before retrying.
 
 Stream failures may include a fixed reason in `Task.error` and the audit summary, e.g. `invalid or incomplete model stream [missing_done]`. Other codes are `invalid_frame`, `stream_limit`, `tool_index`, `tool_id`, `tool_arguments`, `tool_not_declared` and `tool_limit`. Reasons never include returned tool names, arguments or raw response bodies.
 
@@ -57,13 +57,26 @@ Paired browsers with `read` share available projects in the Mac's SQLite databas
 
 Project retrieval filters the index before ranking and verifies sources within the project. Citation paths returned to browsers remain root-relative; model file arguments are project-relative under that same root ID. Write previews identify the full root-relative target. Project commands use a pinned folder descriptor as cwd. Command templates, per-operation consent, local-only mode and device permissions are unchanged. This scope does not sandbox an external MCP service or restrict separately authorized browser-wide knowledge searches.
 
+### Schedules
+
+Paired browsers with `chat` manage scheduled tasks stored in the Mac's SQLite database, shared across the host's devices. A schedule fires only while the daemon is running; a window missed while it was down is skipped, not replayed. Each run starts an ordinary task that re-checks the owning device's live grants, permissions and approval rules.
+
+* GET `/api/schedules` → `{"schedules":[Schedule,…]}` newest first. POST `/api/schedules` and PUT `/api/schedules/{id}` `{"cron":"0 9 * * *","prompt":"…","model":"local","permissions":["read"],"roots":["notes"],"projectId":"","unattended":true,"localOnly":true,"enabled":true}` → Schedule; DELETE `/api/schedules/{id}`. POST `/api/schedules/{id}/run` `{}` → Task, launched now under the requesting device's grants.
+* `cron` is a five-field expression (minute hour day-of-month month day-of-week), accepting `*`, `a`, `a-b`, `a,b` and a `/step` suffix on any of them, plus `@hourly @daily @midnight @weekly @monthly @yearly @annually`. It is validated on write. Day-of-week accepts `0`–`7` where `0` and `7` both mean Sunday; when both day fields are restricted a day matches if either does.
+* `permissions` must be a subset of the device's own grants and may only name `read`, `write`, `network`, `command`, `mcp`, `cloud` or `memory`; `roots` must be authorized root IDs, and any `projectId` must sit under them. Unattended runs are pinned to `localOnly: true` and may hold only `read` and `memory`, since nobody is present to approve an operation. An empty `model` uses automatic routing.
+* `lastStatus` is a fixed code — `started`, `unavailable`, `busy` or `error` — and never carries paths, prompts or model output. `unavailable` means the owning device was revoked or no longer holds a required grant; `busy` means the host already had eight running tasks. `nextRunAt`, `lastRunAt` and `lastTaskId` describe the most recent attempt.
+
+```json
+{"id":"…","deviceId":"…","cron":"0 9 * * *","prompt":"…","model":"local","localOnly":true,"permissions":["read"],"roots":["notes"],"projectId":"","unattended":true,"enabled":true,"nextRunAt":"…","lastRunAt":"…","lastTaskId":"…","lastStatus":"started","createdAt":"…"}
+```
+
 ## Local admin only
 
 * GET `/admin/folder-request` → `{"pending":null}` or `{"pending":{"id":"…","action":"add","device":"…","remote":false,"expiresAt":"…"}}`; `?wait=1` waits up to 45 seconds. Existing-grant changes also include `target` (the host-only root record). POST `/admin/folder-request` `{"id":"…","allow":false}` denies; after explicit host consent use `allow:true`, including `path` (absolute resolved directory chosen on Mac) **only** for add. The Mac app uses this private socket even when its settings window is closed.
 * GET `/admin/status` → `{"url":"http://127.0.0.1:8787","origin":"","remote":false}`. POST `/admin/remote` `{"enabled":false}` (HTTPS off by default).
 * POST `/admin/invites` `{}` → `{"code":"…","expiresAt":"…"}`. GET `/admin/pending` → `{"pending":[{"id":"…","name":"…","phrase":"…","expiresAt":"…"}]}`. POST `/admin/confirm` `{"id":"…","allow":true,"permissions":["chat","read"]}`. GET `/admin/devices` → `{"devices":[{"id":"…","name":"…","permissions":["chat"],"expiresAt":"…"}]}`. POST `/admin/revoke` `{"id":"…"}`.
-* GET `/admin/config` returns below object; PUT `/admin/config` replaces whole object, cancels active tasks, persists and applies immediately. POST `/admin/reindex` `{}` rebuilds authorized index. Provider names `ollama|openai|anthropic|gemini`; Keychain service `app.xuan.providers`, account = exact cloud `url` including version prefix with all trailing `/` removed. Empty search URL disables search. Search (`GET ?q=…`) and Streamable HTTP MCP service URLs require HTTPS or loopback and no configured query.
+* GET `/admin/config` returns below object; PUT `/admin/config` replaces whole object, cancels active tasks, persists and applies immediately. POST `/admin/reindex` `{}` rebuilds authorized index. Provider names `ollama|openai|anthropic|gemini`; Keychain service `app.xuan.providers`, account = exact cloud `url` including version prefix with all trailing `/` removed. Empty search URL disables search. Search (`GET ?q=…`) and Streamable HTTP MCP service URLs require HTTPS or loopback and no configured query. Optional `embedding` `{"enabled":true,"model":"embeddinggemma-2:740m"}` enables local-only vector reranking of search results through the same loopback Ollama endpoint; it is off unless enabled with a downloaded model, a vector-model change rebuilds the index, and a missing model degrades silently to keyword search.
 
 ```json
-{"models":[{"id":"local","name":"Local","provider":"ollama","model":"qwen3.5:9b-mlx","url":"http://127.0.0.1:11434"}],"roots":[{"id":"notes","name":"Notes","path":"/absolute/path","writable":false}],"commands":[{"name":"example","path":"/usr/bin/uname","args":["-a"]}],"mcp":[{"name":"example","url":"https://example.org/mcp","tools":["lookup"]}],"searchURL":""}
+{"models":[{"id":"local","name":"Local","provider":"ollama","model":"qwen3.5:9b-mlx","url":"http://127.0.0.1:11434"}],"roots":[{"id":"notes","name":"Notes","path":"/absolute/path","writable":false}],"commands":[{"name":"example","path":"/usr/bin/uname","args":["-a"]}],"mcp":[{"name":"example","url":"https://example.org/mcp","tools":["lookup"]}],"searchURL":"","embedding":{"enabled":false,"model":"embeddinggemma-2:740m"}}
 ```

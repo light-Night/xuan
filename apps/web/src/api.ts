@@ -13,7 +13,9 @@ export function projectPath(session: Session, project: Project) {
   return [root?.name || project.root, project.path].filter(Boolean).join('/')
 }
 export type Citation = { root: string; path: string; paragraph: number; text: string }
+export type Attachment = { name: string; text: string }
 export type Memory = { id: string; text: string }
+export type MemoryCandidate = { id: string; taskId: string; text: string; createdAt: string; status: string }
 export type Skill = {
   id: string
   name: string
@@ -24,7 +26,25 @@ export type Skill = {
   builtin: boolean
 }
 export type Audit = { seq: number; at: string; type: string; summary: string }
-export type Approval = { id: string; kind: string; summary: string; detail: string; expiresAt: string }
+export type Schedule = {
+  id: string
+  deviceId: string
+  cron: string
+  prompt: string
+  model: string
+  localOnly: boolean
+  permissions: string[]
+  roots: string[]
+  projectId?: string
+  unattended: boolean
+  enabled: boolean
+  nextRunAt: string
+  lastRunAt?: string
+  lastTaskId?: string
+  lastStatus?: string
+  createdAt: string
+}
+export type Approval = { id: string; kind: string; summary: string; detail: string }
 export type Pairing = { id: string; phrase: string; expiresAt: string }
 export type Status = 'planned' | 'running' | 'waiting' | 'completed' | 'failed' | 'stopped' | 'interrupted'
 export type PlanStepStatus = 'pending' | 'running' | 'waiting' | 'completed' | 'failed' | 'stopped'
@@ -49,6 +69,7 @@ export type TaskSpec = {
   roots: string[]
   permissions: string[]
   useMemory: boolean
+  attachments?: Attachment[]
   fast?: boolean
   compact?: boolean
   carryFrom?: string
@@ -126,6 +147,9 @@ export const grants: Record<string, string> = {
   chat: '对话', read: '读取文件', write: '写入文件', network: '网络访问',
   command: '白名单命令', mcp: 'MCP 工具', cloud: '云端模型', memory: '长期记忆',
   web: '读取网页', search: '联网搜索', browser: '操作浏览器',
+}
+export const scheduleStatuses: Record<string, string> = {
+  started: '已触发', unavailable: '设备不可用', busy: '忙碌跳过', error: '执行出错',
 }
 
 const errorLabels = new Map([

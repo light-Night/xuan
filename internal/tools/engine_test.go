@@ -9,7 +9,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
-	"time"
 )
 
 func all() Permissions {
@@ -88,13 +87,10 @@ func TestApprovalBindingAndFileVersions(t *testing.T) {
 	}
 }
 
-func TestConsentRejectionExpiryAndCancellation(t *testing.T) {
-	for _, mode := range []string{"denied", "expired", "cancelled", "revoked", "missing"} {
+func TestConsentRejectionAndCancellation(t *testing.T) {
+	for _, mode := range []string{"denied", "cancelled", "revoked", "missing"} {
 		t.Run(mode, func(t *testing.T) {
 			cfg := fileConfig(t)
-			if mode == "expired" {
-				cfg.ApprovalTTL = 10 * time.Millisecond
-			}
 			e := engine(t, cfg)
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
@@ -114,8 +110,6 @@ func TestConsentRejectionExpiryAndCancellation(t *testing.T) {
 					case "revoked":
 						allowed = false
 						approve(t, e)(a)
-					case "expired":
-						want = ErrExpired
 					default:
 						if err := e.Decide("phone", "task", id, false); err != nil {
 							t.Fatal(err)

@@ -90,6 +90,64 @@ func TestMemories(t *testing.T) {
 	}
 }
 
+func TestMemoryCandidates(t *testing.T) {
+	s := newStore(t)
+	ctx := t.Context()
+	if n, err := s.SuggestMemories(ctx, "task-1", []string{"", "  ", "\x00"}); err != nil || n != 0 {
+		t.Fatalf("blank suggestion: %d %v", n, err)
+	}
+	if n, err := s.SuggestMemories(ctx, "task-1", []string{"记住我喜欢半糖", "记住我喜欢半糖", ""}); err != nil || n != 1 {
+		t.Fatalf("suggest: %d %v", n, err)
+	}
+	pending, err := s.ListCandidates(ctx)
+	if err != nil || len(pending) != 1 || pending[0].TaskID != "task-1" || pending[0].Text != "记住我喜欢半糖" {
+		t.Fatalf("list: %+v %v", pending, err)
+	}
+	// A second task must not duplicate an existing pending candidate.
+	if n, err := s.SuggestMemories(ctx, "task-2", []string{"记住我喜欢半糖"}); err != nil || n != 0 {
+		t.Fatalf("duplicate suggestion: %d %v", n, err)
+	}
+	if err := s.DismissCandidate(ctx, pending[0].ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.DismissCandidate(ctx, pending[0].ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("dismiss twice: %v", err)
+	}
+	if got, err := s.ListCandidates(ctx); err != nil || len(got) != 0 {
+		t.Fatalf("dismissed candidate still pending: %+v %v", got, err)
+	}
+	if _, err := s.ConfirmCandidate(ctx, pending[0].ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("confirmed a dismissed candidate: %v", err)
+	}
+
+	// Confirming is the only path into knowledge_memories.
+	var id string
+	if _, err := s.SuggestMemories(ctx, "task-3", []string{"以后都用中文回答"}); err != nil {
+		t.Fatal(err)
+	}
+	if pending, err = s.ListCandidates(ctx); err != nil || len(pending) != 1 {
+		t.Fatalf("pending: %+v %v", pending, err)
+	}
+	id = pending[0].ID
+	m, err := s.ConfirmCandidate(ctx, id)
+	if err != nil || m.Text != "以后都用中文回答" {
+		t.Fatalf("confirm: %+v %v", m, err)
+	}
+	if _, err := s.ConfirmCandidate(ctx, id); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("confirm twice: %v", err)
+	}
+	if memories, err := s.ListMemories(ctx); err != nil || len(memories) != 1 || memories[0] != m {
+		t.Fatalf("memory not created: %+v %v", memories, err)
+	}
+	if got, err := s.ListCandidates(ctx); err != nil || len(got) != 0 {
+		t.Fatalf("confirmed candidate still pending: %+v %v", got, err)
+	}
+	// A confirmed memory also suppresses an identical suggestion.
+	if n, err := s.SuggestMemories(ctx, "task-4", []string{"以后都用中文回答"}); err != nil || n != 0 {
+		t.Fatalf("duplicate of confirmed memory: %d %v", n, err)
+	}
+}
+
 func TestChineseFTSCitations(t *testing.T) {
 	s, dir := newStore(t), t.TempDir()
 	grants := map[string]string{"notes": dir}

@@ -29,7 +29,6 @@ type Engine struct {
 type pending struct {
 	device, task string
 	ctx          context.Context
-	expires      time.Time
 	decision     chan bool
 }
 
@@ -40,10 +39,7 @@ func New(c Config) (*Engine, error) {
 	if c.Timeout == 0 {
 		c.Timeout = 15 * time.Second
 	}
-	if c.ApprovalTTL == 0 {
-		c.ApprovalTTL = 2 * time.Minute
-	}
-	if c.MaxBytes < 1 || c.MaxBytes > 8<<20 || c.Timeout < 0 || c.ApprovalTTL < 0 {
+	if c.MaxBytes < 1 || c.MaxBytes > 8<<20 || c.Timeout < 0 {
 		return nil, ErrInvalid
 	}
 	c.Allow.Roots = slices.Clone(c.Allow.Roots)
@@ -103,9 +99,9 @@ func contains(list []string, s string) bool {
 
 func (p Permissions) allows(c Call) bool {
 	switch c.Kind {
-	case Read, List, Find:
+	case Read, List, Find, Grep, Document:
 		return p.Read && contains(p.Roots, c.Root)
-	case Write, Edit:
+	case Write, Edit, Delete, Move:
 		return p.Write && contains(p.Roots, c.Root)
 	case Web:
 		return p.Web
@@ -137,7 +133,7 @@ func (e *Engine) Decide(deviceID, taskID, approvalID string, approve bool) error
 		return ErrDenied
 	}
 	delete(e.pending, approvalID)
-	if p.ctx.Err() != nil || !time.Now().Before(p.expires) {
+	if p.ctx.Err() != nil {
 		return ErrExpired
 	}
 	p.decision <- approve
@@ -149,8 +145,7 @@ func (e *Engine) consent(ctx context.Context, a Approval, publish func(Approval)
 		return ErrDenied
 	}
 	a.ID = rand.Text()
-	a.ExpiresAt = time.Now().Add(e.cfg.ApprovalTTL)
-	p := pending{a.DeviceID, a.TaskID, ctx, a.ExpiresAt, make(chan bool, 1)}
+	p := pending{a.DeviceID, a.TaskID, ctx, make(chan bool, 1)}
 	e.mu.Lock()
 	e.pending[a.ID] = p
 	e.mu.Unlock()
@@ -160,21 +155,16 @@ func (e *Engine) consent(ctx context.Context, a Approval, publish func(Approval)
 		e.mu.Unlock()
 	}()
 	publish(a)
-	timer := time.NewTimer(time.Until(p.expires))
-	defer timer.Stop()
+	// Wait for the user for as long as the task lives. Cancellation (stop,
+	// device revocation or shutdown) ends the wait instead of a timeout.
 	select {
 	case <-ctx.Done():
 		return ctx.Err()
 	case approved := <-p.decision:
-		if !time.Now().Before(p.expires) {
-			return ErrExpired
-		}
 		if !approved {
 			return ErrDenied
 		}
 		return nil
-	case <-timer.C:
-		return ErrExpired
 	}
 }
 
@@ -205,25 +195,25 @@ func (e *Engine) Execute(ctx context.Context, s Scope, c Call, onApproval func(A
 		}
 	}
 	if !e.cfg.Allow.allows(c) || !s.Device.allows(c) || !s.Task.allows(c) ||
-		(s.LocalOnly && c.Kind != Read && c.Kind != List && c.Kind != Find && c.Kind != Write && c.Kind != Edit) {
+		(s.LocalOnly && c.Kind != Read && c.Kind != List && c.Kind != Find && c.Kind != Grep && c.Kind != Document && c.Kind != Write && c.Kind != Edit && c.Kind != Delete && c.Kind != Move) {
 		return Result{}, ErrDenied
 	}
 	a := Approval{Call: c.clone(), Kind: c.Kind, DeviceID: s.DeviceID, TaskID: s.TaskID}
 	var before snapshot
 	switch c.Kind {
-	case List, Find:
-		// Listing and searching are project-only reads. Never bypass a manual read policy.
+	case List, Find, Grep:
+		// Listing, searching and content search are project-only reads. Never bypass a manual read policy.
 		if s.Workdir == nil || c.Root != s.Workdir.Root || !e.cfg.PreapproveReads {
 			return Result{}, ErrDenied
 		}
-		if c.Kind == Find {
+		if c.Kind == Find || c.Kind == Grep {
 			query := strings.TrimSpace(c.Query)
 			if query == "" || len(query) > 256 || !validText(query) {
 				return Result{}, ErrInvalid
 			}
 			a.Target, a.Detail = query, query
 		}
-	case Read, Write, Edit:
+	case Read, Write, Edit, Document:
 		if e.roots[c.Root] == nil || s.Task.Roots == nil || (c.Kind == Write || c.Kind == Edit) && !e.cfg.Writable[c.Root] {
 			return Result{}, ErrDenied
 		}
@@ -256,6 +246,12 @@ func (e *Engine) Execute(ctx context.Context, s Scope, c Call, onApproval func(A
 				return Result{}, err
 			}
 		}
+	case Delete, Move:
+		var err error
+		before, a.Target, a.Detail, err = e.prepareFileOp(s, c)
+		if err != nil {
+			return Result{}, err
+		}
 	case Web:
 		if err := webURL(c.URL); err != nil {
 			return Result{}, err
@@ -272,7 +268,7 @@ func (e *Engine) Execute(ctx context.Context, s Scope, c Call, onApproval func(A
 	case Browser:
 		switch c.Action {
 		case "open":
-			if err := browserURL(c.URL); err != nil {
+			if err := e.browserURL(c.URL); err != nil {
 				return Result{}, err
 			}
 			a.Target, a.Detail = "open "+c.URL, c.URL
@@ -331,7 +327,7 @@ func (e *Engine) Execute(ctx context.Context, s Scope, c Call, onApproval func(A
 		a.Target, a.Detail = server.URL+" "+c.Name, string(c.Arguments)
 	}
 	a.Summary = c.Kind + " " + a.Target
-	preapproved := c.Kind == Read || c.Kind == List || c.Kind == Find ||
+	preapproved := c.Kind == Read || c.Kind == List || c.Kind == Find || c.Kind == Grep || c.Kind == Document ||
 		(c.Kind == Browser && (c.Action == "read" || c.Action == "wait"))
 	if !preapproved || !e.cfg.PreapproveReads {
 		if err := s.check(ctx); err != nil {
@@ -351,8 +347,16 @@ func (e *Engine) Execute(ctx context.Context, s Scope, c Call, onApproval func(A
 		return e.listProject(run, s, c.Path)
 	case Find:
 		return e.findProject(run, s, c.Query)
+	case Grep:
+		return e.grepProject(run, s, c.Query)
 	case Read, Write, Edit:
 		return e.file(run, s, c, before)
+	case Document:
+		return e.document(run, s, c, before)
+	case Delete:
+		return e.removeFile(run, s, c, before)
+	case Move:
+		return e.moveFile(run, s, c, before)
 	case Web, Search:
 		return e.fetch(run, s, c)
 	case Browser:

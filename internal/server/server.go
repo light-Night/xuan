@@ -206,9 +206,17 @@ func (s Server) Public(web fs.FS) http.Handler {
 	for _, pattern := range []string{"GET /api/memories", "POST /api/memories", "PUT /api/memories/{id}", "DELETE /api/memories/{id}"} {
 		mux.Handle(pattern, endpoint(s.memories))
 	}
+	mux.Handle("GET /api/memory-candidates", endpoint(s.memoryCandidates))
+	mux.Handle("POST /api/memory-candidates/{id}", endpoint(s.memoryCandidates))
 	for _, pattern := range []string{"GET /api/skills", "POST /api/skills", "PUT /api/skills/{id}", "DELETE /api/skills/{id}"} {
 		mux.Handle(pattern, endpoint(s.skills))
 	}
+	for _, pattern := range []string{"GET /api/schedules", "POST /api/schedules", "PUT /api/schedules/{id}", "DELETE /api/schedules/{id}"} {
+		mux.Handle(pattern, endpoint(s.schedules))
+	}
+	mux.Handle("POST /api/schedules/{id}/run", endpoint(func(r *http.Request, d access.Device) (any, error) {
+		return s.Agent.RunSchedule(r.Context(), d, r.PathValue("id"))
+	}))
 	mux.Handle("GET /api/", http.NotFoundHandler())
 	static := http.FileServerFS(web)
 	mux.HandleFunc("GET /", func(w http.ResponseWriter, r *http.Request) {
@@ -268,6 +276,28 @@ func (s Server) memories(r *http.Request, d access.Device) (any, error) {
 	return k.UpdateMemory(ctx, id, in.Text)
 }
 
+func (s Server) memoryCandidates(r *http.Request, d access.Device) (any, error) {
+	if !d.Has("memory") {
+		return nil, agent.ErrDenied
+	}
+	k := s.Agent.Knowledge
+	ctx := r.Context()
+	if r.Method == http.MethodGet {
+		rows, err := k.ListCandidates(ctx)
+		return object{"candidates": rows}, err
+	}
+	var in struct {
+		Confirm *bool `json:"confirm"`
+	}
+	if decode(r, &in) != nil || in.Confirm == nil {
+		return nil, agent.ErrInvalid
+	}
+	if *in.Confirm {
+		return k.ConfirmCandidate(ctx, r.PathValue("id"))
+	}
+	return nil, k.DismissCandidate(ctx, r.PathValue("id"))
+}
+
 func (s Server) skills(r *http.Request, d access.Device) (any, error) {
 	ctx, id := r.Context(), r.PathValue("id")
 	switch r.Method {
@@ -285,6 +315,25 @@ func (s Server) skills(r *http.Request, d access.Device) (any, error) {
 		return s.Agent.CreateSkill(ctx, d, in)
 	}
 	return s.Agent.UpdateSkill(ctx, d, id, in)
+}
+
+func (s Server) schedules(r *http.Request, d access.Device) (any, error) {
+	ctx, id := r.Context(), r.PathValue("id")
+	switch r.Method {
+	case http.MethodGet:
+		rows, err := s.Agent.Schedules(ctx, d)
+		return object{"schedules": rows}, err
+	case http.MethodDelete:
+		return nil, s.Agent.DeleteSchedule(ctx, d, id)
+	}
+	var in agent.ScheduleSpec
+	if err := decode(r, &in); err != nil {
+		return nil, err
+	}
+	if r.Method == http.MethodPost {
+		return s.Agent.CreateSchedule(ctx, d, in)
+	}
+	return s.Agent.UpdateSchedule(ctx, d, id, in)
 }
 
 func (s Server) task(r *http.Request, d access.Device) (any, error) {

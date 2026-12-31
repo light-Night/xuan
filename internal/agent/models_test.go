@@ -200,3 +200,54 @@ func TestModelCredentialValidationAndFailure(t *testing.T) {
 		t.Fatal("keychain failure leaked or changed configuration")
 	}
 }
+
+func TestBuildEmbedderHonorsConfig(t *testing.T) {
+	local := []providers.Endpoint{{ID: "local", Kind: providers.Ollama, Model: "chat", BaseURL: "http://127.0.0.1:11434"}}
+	if emb, key := buildEmbedder(Config{Models: local}); emb != nil || key != "" {
+		t.Fatal("missing embedding config wired an embedder")
+	}
+	if emb, key := buildEmbedder(Config{Models: local, Embedding: &Embedding{Model: "m"}}); emb != nil || key != "" {
+		t.Fatal("disabled embedding wired an embedder")
+	}
+	if emb, _ := buildEmbedder(Config{Models: local, Embedding: &Embedding{Enabled: true}}); emb != nil {
+		t.Fatal("empty embedding model accepted")
+	}
+	emb, key := buildEmbedder(Config{Models: local, Embedding: &Embedding{Enabled: true, Model: "embeddinggemma-2:740m"}})
+	if emb == nil || emb.Model() != "embeddinggemma-2:740m" || !strings.Contains(key, "embeddinggemma-2:740m") {
+		t.Fatalf("enabled embedding not wired: %v %q", emb, key)
+	}
+	cloud := []providers.Endpoint{{Kind: providers.OpenAI, BaseURL: "https://api.invalid/v1"}}
+	if emb, _ := buildEmbedder(Config{Models: cloud, Embedding: &Embedding{Enabled: true, Model: "m"}}); emb != nil {
+		t.Fatal("cloud-only config wired a local embedder")
+	}
+	remote := []providers.Endpoint{{Kind: providers.Ollama, BaseURL: "http://example.invalid"}}
+	if emb, _ := buildEmbedder(Config{Models: remote, Embedding: &Embedding{Enabled: true, Model: "m"}}); emb != nil {
+		t.Fatal("non-loopback embedding base accepted")
+	}
+}
+
+func TestConfigureTogglesLocalEmbedding(t *testing.T) {
+	c, _ := controller(t)
+	ctx := t.Context()
+	if c.policy.embedKey != "" || c.policy.embedder != nil {
+		t.Fatal("embedding enabled by default")
+	}
+	cfg := c.Config()
+	cfg.Embedding = &Embedding{Enabled: true, Model: "embeddinggemma-2:740m"}
+	if err := c.Configure(ctx, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if c.policy.embedder == nil || c.policy.embedKey == "" {
+		t.Fatal("embedding not wired after configure")
+	}
+	if saved := c.SavedConfig(); saved.Embedding == nil || !saved.Embedding.Enabled {
+		t.Fatal("embedding not persisted")
+	}
+	cfg.Embedding = &Embedding{Enabled: false}
+	if err := c.Configure(ctx, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if c.policy.embedder != nil || c.policy.embedKey != "" {
+		t.Fatal("embedding not disabled")
+	}
+}

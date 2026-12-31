@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -363,6 +364,123 @@ func TestIdleLimitAllowsSlowStreamsButNotSilence(t *testing.T) {
 				t.Fatal(err)
 			}
 		})
+	}
+}
+
+func TestRetryOption(t *testing.T) {
+	e := cloud(OpenAI)
+	r, err := New([]Endpoint{e}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.retries != defaultRetries || r.backoff != defaultBackoff {
+		t.Fatalf("defaults: retries=%d backoff=%v", r.retries, r.backoff)
+	}
+	r, err = New([]Endpoint{e}, nil, WithRetry(0, 10*time.Millisecond))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.retries != 0 || r.backoff != 10*time.Millisecond {
+		t.Fatalf("override: retries=%d backoff=%v", r.retries, r.backoff)
+	}
+	// Negative retries and non-positive backoff keep the corresponding default.
+	r, err = New([]Endpoint{e}, nil, WithRetry(-1, 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.retries != defaultRetries || r.backoff != defaultBackoff {
+		t.Fatalf("defaults not kept: retries=%d backoff=%v", r.retries, r.backoff)
+	}
+}
+
+func TestStreamRetriesTransientBeforeOutput(t *testing.T) {
+	var hits atomic.Int32
+	r := mockRouter(t, Ollama, func(w http.ResponseWriter, req *http.Request) {
+		io.Copy(io.Discard, req.Body)
+		if n := hits.Add(1); n <= 2 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		fmt.Fprintln(w, `{"message":{"content":"ok"},"done":true}`)
+	})
+	r.backoff = time.Millisecond
+	var got string
+	if err := r.Stream(t.Context(), chat(), func(d Delta) error { got += d.Text; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if got != "ok" || hits.Load() != 3 {
+		t.Fatalf("got %q after %d attempts", got, hits.Load())
+	}
+}
+
+func TestStreamRetriesRateLimit(t *testing.T) {
+	var hits atomic.Int32
+	r := mockRouter(t, Ollama, func(w http.ResponseWriter, req *http.Request) {
+		io.Copy(io.Discard, req.Body)
+		if hits.Add(1) == 1 {
+			w.WriteHeader(http.StatusTooManyRequests)
+			return
+		}
+		fmt.Fprintln(w, `{"message":{"content":"ok"},"done":true}`)
+	})
+	r.backoff = time.Millisecond
+	if err := r.Stream(t.Context(), chat(), ignore); err != nil || hits.Load() != 2 {
+		t.Fatalf("err=%v attempts=%d", err, hits.Load())
+	}
+}
+
+func TestStreamDoesNotRetryPermanentStatus(t *testing.T) {
+	for _, code := range []int{http.StatusBadRequest, http.StatusUnauthorized, http.StatusNotFound} {
+		t.Run(http.StatusText(code), func(t *testing.T) {
+			var hits atomic.Int32
+			r := mockRouter(t, Ollama, func(w http.ResponseWriter, req *http.Request) {
+				io.Copy(io.Discard, req.Body)
+				hits.Add(1)
+				w.WriteHeader(code)
+			})
+			r.backoff = time.Millisecond
+			err := r.Stream(t.Context(), chat(), ignore)
+			var status statusError
+			if !errors.As(err, &status) || int(status) != code || hits.Load() != 1 {
+				t.Fatalf("code %d: err=%v attempts=%d", code, err, hits.Load())
+			}
+		})
+	}
+}
+
+func TestStreamDoesNotRetryProtocolFaults(t *testing.T) {
+	var hits atomic.Int32
+	r := mockRouter(t, Ollama, func(w http.ResponseWriter, req *http.Request) {
+		io.Copy(io.Discard, req.Body)
+		hits.Add(1)
+		// Malformed frame: fails before any delta is emitted.
+		fmt.Fprintln(w, `{"done":"secret"}`)
+	})
+	r.backoff = time.Millisecond
+	if err := r.Stream(t.Context(), chat(), ignore); !errors.Is(err, ErrProtocol) || hits.Load() != 1 {
+		t.Fatalf("err=%v attempts=%d", err, hits.Load())
+	}
+}
+
+func TestStreamDoesNotRetryAfterEmit(t *testing.T) {
+	var hits atomic.Int32
+	r := mockRouter(t, Ollama, func(w http.ResponseWriter, req *http.Request) {
+		io.Copy(io.Discard, req.Body)
+		hits.Add(1)
+		fmt.Fprintln(w, `{"message":{"content":"partial"},"done":false}`)
+		w.(http.Flusher).Flush()
+		// Drop the connection without the stream's completion marker: a
+		// retryable transport failure that must not replay the prompt.
+		conn, _, err := w.(http.Hijacker).Hijack()
+		if err != nil {
+			t.Errorf("hijack: %v", err)
+			return
+		}
+		conn.Close()
+	})
+	r.backoff = time.Millisecond
+	if err := r.Stream(t.Context(), chat(), ignore); err == nil || hits.Load() != 1 {
+		t.Fatalf("err=%v attempts=%d", err, hits.Load())
 	}
 }
 

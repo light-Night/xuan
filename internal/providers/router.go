@@ -17,11 +17,38 @@ type Router struct {
 	keys      KeyStore
 	client    *http.Client
 	idle      time.Duration
+	retries   int
+	backoff   time.Duration
 }
 
 // A local model may load, or buffer a long tool call, without sending
 // anything. Bound the silence, not the total length of an answer.
 const streamIdle = 10 * time.Minute
+
+// Transient failures observed before any output are retried on the same
+// endpoint. Nothing is ever replayed to another model, and nothing is retried
+// once a delta has reached the caller.
+const (
+	defaultRetries = 2
+	defaultBackoff = 200 * time.Millisecond
+	maxBackoff     = 5 * time.Second
+)
+
+// Option customizes a Router at construction time.
+type Option func(*Router)
+
+// WithRetry overrides the retry budget. A negative retries or non-positive
+// backoff keeps the corresponding default.
+func WithRetry(retries int, backoff time.Duration) Option {
+	return func(r *Router) {
+		if retries >= 0 {
+			r.retries = retries
+		}
+		if backoff > 0 {
+			r.backoff = backoff
+		}
+	}
+}
 
 const (
 	DefaultLocalContextTokens = 262144
@@ -47,7 +74,7 @@ func defaultCapabilities(kind Kind) Capabilities {
 }
 
 // New takes a snapshot. Order gives priority for automatic selection.
-func New(endpoints []Endpoint, keys KeyStore) (*Router, error) {
+func New(endpoints []Endpoint, keys KeyStore, opts ...Option) (*Router, error) {
 	if keys == nil {
 		keys = keychain{}
 	}
@@ -66,17 +93,22 @@ func New(endpoints []Endpoint, keys KeyStore) (*Router, error) {
 	}
 	// Neither an environment proxy nor a redirect may move a prompt or key
 	// to another destination after selection/approval.
-	return &Router{endpoints: models, keys: keys, idle: streamIdle, client: &http.Client{
-		Transport: &http.Transport{
-			DialContext:         (&net.Dialer{Timeout: 15 * time.Second}).DialContext,
-			TLSHandshakeTimeout: 15 * time.Second,
-			IdleConnTimeout:     90 * time.Second,
-			ForceAttemptHTTP2:   true,
-		},
-		CheckRedirect: func(*http.Request, []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
-	}}, nil
+	r := &Router{endpoints: models, keys: keys, idle: streamIdle,
+		retries: defaultRetries, backoff: defaultBackoff, client: &http.Client{
+			Transport: &http.Transport{
+				DialContext:         (&net.Dialer{Timeout: 15 * time.Second}).DialContext,
+				TLSHandshakeTimeout: 15 * time.Second,
+				IdleConnTimeout:     90 * time.Second,
+				ForceAttemptHTTP2:   true,
+			},
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		}}
+	for _, opt := range opts {
+		opt(r)
+	}
+	return r, nil
 }
 
 var geminiModel = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]*$`)

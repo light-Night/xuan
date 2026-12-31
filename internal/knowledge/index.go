@@ -64,6 +64,9 @@ func (s *Store) Index(ctx context.Context, id, path string) (count int, err erro
 	if err = s.replace(ctx, id, dir, docs); err != nil {
 		return 0, err
 	}
+	// Refresh the local vector index. Best-effort: a failure (e.g. the local
+	// embedding model is unavailable) leaves keyword search fully working.
+	s.embedDocs(ctx, id, dir, docs)
 	return len(docs), nil
 }
 
@@ -83,6 +86,9 @@ func (s *Store) Revoke(ctx context.Context, id string) error {
 		case <-ctx.Done():
 			return ctx.Err()
 		}
+	}
+	if _, err := s.db.ExecContext(ctx, `DELETE FROM knowledge_embeddings WHERE root = ?`, id); err != nil {
+		return err
 	}
 	_, err := s.db.ExecContext(ctx, `DELETE FROM knowledge_fts WHERE root = ?`, id)
 	return err

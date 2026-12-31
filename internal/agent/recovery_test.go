@@ -253,3 +253,29 @@ func TestThinkingAndFastMode(t *testing.T) {
 		t.Fatalf("fast mode notice missing: %v", *bodies)
 	}
 }
+
+const thinkingOnlyFrame = `{"done":true,"message":{"thinking":"先想一下"}}`
+
+func TestThinkingOnlyTurnIsRetriedOnce(t *testing.T) {
+	c, d, task, bodies := scripted(t, nil, func(n int) string {
+		if n == 1 {
+			return thinkingOnlyFrame
+		}
+		return answerFrame
+	})
+	done := waitStatus(t, c, d, task.ID, "completed")
+	if done.Answer != "finished" || len(*bodies) != 2 {
+		t.Fatalf("answer %q after %d requests", done.Answer, len(*bodies))
+	}
+	if !strings.Contains((*bodies)[1], "Write the final answer now as plain text") {
+		t.Fatalf("retry is missing the nudge: %s", (*bodies)[1])
+	}
+}
+
+func TestPersistentThinkingOnlyTurnFails(t *testing.T) {
+	c, d, task, bodies := scripted(t, nil, func(int) string { return thinkingOnlyFrame })
+	failed := waitStatus(t, c, d, task.ID, "failed")
+	if failed.Error != errEmptyAnswer.Error() || failed.Answer != "" || len(*bodies) != 2 {
+		t.Fatalf("error=%q answer=%q requests=%d", failed.Error, failed.Answer, len(*bodies))
+	}
+}
